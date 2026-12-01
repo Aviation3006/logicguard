@@ -263,3 +263,49 @@ def test_slice_diff_typescript_route_and_empty_context_line() -> None:
     assert contexts[0].function_name == "POST /pay"
     assert contexts[0].ast_signals["routes"] == [{"method": "POST", "path": "/pay"}]
     assert contexts[0].ast_signals["changed_lines"] == [3]
+
+
+def test_slice_diff_ignores_embedded_nul_path(tmp_path: Path) -> None:
+    (tmp_path / "ok.py").write_text("def safe():\n    return 1\n", encoding="utf-8")
+    diff = (
+        'diff --git "a/bad\\000.py" "b/bad\\000.py"\n'
+        '--- "a/bad\\000.py"\n'
+        '+++ "b/bad\\000.py"\n'
+        "@@ -1 +1 @@\n"
+        "+def evil(): pass\n"
+        "diff --git a/ok.py b/ok.py\n"
+        "--- a/ok.py\n"
+        "+++ b/ok.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def safe():\n"
+        "+    return 1\n"
+    )
+    contexts = slice_diff(diff, repo_root=tmp_path)
+    assert [c.file_path for c in contexts] == ["ok.py"]
+    assert [c.function_name for c in contexts] == ["safe"]
+
+
+def test_slice_diff_standalone_hunkless_deletion_does_not_leak_to_next_file() -> None:
+    diff = (
+        "--- a/gone.py\n"
+        "+++ /dev/null\n"
+        "--- a/kept.py\n"
+        "+++ kept.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def keep():\n"
+        "+    return verify()\n"
+    )
+    parsed = parse_unified_diff(diff)
+    assert [(f.file_path, f.is_deleted) for f in parsed] == [
+        ("gone.py", True),
+        ("kept.py", False),
+    ]
+
+    contexts = slice_diff(
+        diff,
+        file_sources={"kept.py": "def keep():\n    return verify()\n"},
+    )
+    assert len(contexts) == 1
+    assert contexts[0].file_path == "kept.py"
+    assert contexts[0].function_name == "keep"
+    assert contexts[0].ast_signals["changed_lines"] == [2]

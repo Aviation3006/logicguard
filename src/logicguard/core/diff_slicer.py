@@ -298,7 +298,7 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
                 continue
         elif (
             not current_file.has_git_header
-            and (hunk_header is not None or current_file.file_path)
+            and (hunk_header is not None or current_file.file_path or current_file.is_deleted)
             and line.startswith("--- ")
             and has_following_plus
         ):
@@ -347,15 +347,17 @@ def _resolve_source(
     file_sources: Mapping[str, str] | None,
 ) -> str | None:
     """Resolve file contents from `file_sources` or safely under `repo_root`."""
+    if "\x00" in file_path:
+        return None
     if file_sources is not None and file_path in file_sources:
         return file_sources[file_path]
     if repo_root is None:
         return None
 
-    resolved_root = repo_root.resolve()
     try:
+        resolved_root = repo_root.resolve()
         candidate = (repo_root / file_path).resolve()
-    except OSError:
+    except (OSError, ValueError):
         return None
     if not candidate.is_relative_to(resolved_root):
         return None
@@ -363,7 +365,7 @@ def _resolve_source(
         if not candidate.is_file():
             return None
         return candidate.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 

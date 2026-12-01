@@ -217,3 +217,30 @@ def test_parse_typescript_multiple_decorators_and_nested_isolation() -> None:
     assert method_sym.calls == ["service?.load"]
     assert inner_sym.kind == "arrow_function"
     assert inner_sym.calls == ["hiddenCall"]
+
+
+@pytest.mark.parametrize("language", ["javascript", "typescript"])
+def test_parse_js_ts_chained_route_calls(language: str) -> None:
+    source = (
+        "app\n"
+        "  .get('/a', authA, (req, res) => {\n"
+        "    doA();\n"
+        "  })\n"
+        "  .post('/b', authB, (req, res) => {\n"
+        "    doB();\n"
+        "  });\n"
+    )
+    file_name = "chained.ts" if language == "typescript" else "chained.js"
+    symbols = parse_source(source, language, file_name)
+    assert [s.function_name for s in symbols] == ["GET /a", "POST /b"]
+
+    get_sym, post_sym = symbols
+    assert get_sym.kind == "route_handler"
+    assert get_sym.routes == [{"method": "GET", "path": "/a"}]
+    assert get_sym.decorators == ["authA"]
+    assert get_sym.calls == ["doA"]
+
+    assert post_sym.kind == "route_handler"
+    assert post_sym.routes == [{"method": "POST", "path": "/b"}]
+    assert post_sym.decorators == ["authB"]
+    assert post_sym.calls == ["doB"]

@@ -663,6 +663,9 @@ def _walk_js(
             route_match = _extract_js_route_call(child, source_bytes, language, file_path)
             if route_match is not None:
                 route_sym, callback_body = route_match
+                func_node = child.child_by_field_name("function")
+                if func_node is not None:
+                    _walk_js(func_node, source_bytes, language, file_path, None, out)
                 out.append(route_sym)
                 if callback_body is not None:
                     _walk_js(callback_body, source_bytes, language, file_path, None, out)
