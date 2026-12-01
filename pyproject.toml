@@ -29,6 +29,7 @@ packages = ["src/logicguard"]
 target-version = "py311"
 line-length = 100
 src = ["src", "tests"]
+extend-exclude = [".agents", "docs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
