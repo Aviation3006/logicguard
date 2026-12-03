@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 import random
 import time
 from abc import ABC, abstractmethod
@@ -159,6 +160,26 @@ def _extract_error_detail(response: httpx.Response) -> str:
     return f"{text[:300]}..." if len(text) > 300 else text
 
 
+def resolve_api_key(api_key: str | None, *, env_var: str, provider_name: str) -> str:
+    """Resolve a non-blank API key from an explicit argument or environment variable."""
+    raw = api_key if api_key is not None else os.environ.get(env_var, "")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ProviderConfigError(
+            f"{provider_name} API key is required (pass api_key or set {env_var})"
+        )
+    return cleaned
+
+
+def validate_temperature(temperature: float, *, provider_name: str) -> float:
+    """Validate that temperature is a non-boolean, finite, non-negative number."""
+    if isinstance(temperature, bool) or not math.isfinite(temperature) or temperature < 0.0:
+        raise ProviderConfigError(
+            f"{provider_name} temperature must be a non-negative finite number"
+        )
+    return float(temperature)
+
+
 class BaseProvider(ABC):
     """Abstract verification provider contract consumed by LogicGuardEngine."""
 
@@ -253,13 +274,13 @@ class HTTPJSONProvider(BaseProvider, ABC):
         cleaned_url = base_url.strip().rstrip("/")
         if not cleaned_url:
             raise ProviderConfigError("Provider base_url must not be blank")
-        if not math.isfinite(timeout) or timeout <= 0.0:
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0.0:
             raise ProviderConfigError("Provider timeout must be a positive finite number")
-        if max_retries < 0:
+        if isinstance(max_retries, bool) or max_retries < 0:
             raise ProviderConfigError("Provider max_retries must be non-negative")
-        if not math.isfinite(backoff_base) or backoff_base < 0.0:
+        if isinstance(backoff_base, bool) or not math.isfinite(backoff_base) or backoff_base < 0.0:
             raise ProviderConfigError("Provider backoff_base must be a non-negative finite number")
-        if not math.isfinite(backoff_max) or backoff_max < 0.0:
+        if isinstance(backoff_max, bool) or not math.isfinite(backoff_max) or backoff_max < 0.0:
             raise ProviderConfigError("Provider backoff_max must be a non-negative finite number")
 
         self.model = model.strip()
@@ -380,6 +401,10 @@ class HTTPJSONProvider(BaseProvider, ABC):
         for attempt in range(self.max_retries + 1):
             try:
                 response = client.post(url, headers=headers, json=payload)
+            except httpx.InvalidURL as exc:
+                raise ProviderConfigError(
+                    f"{self.provider_name} invalid URL {url!r}: {exc}"
+                ) from exc
             except httpx.TransportError as exc:
                 self._sleep_fn(self._handle_transport_error(exc, attempt))
                 continue
@@ -404,6 +429,10 @@ class HTTPJSONProvider(BaseProvider, ABC):
         for attempt in range(self.max_retries + 1):
             try:
                 response = await client.post(url, headers=headers, json=payload)
+            except httpx.InvalidURL as exc:
+                raise ProviderConfigError(
+                    f"{self.provider_name} invalid URL {url!r}: {exc}"
+                ) from exc
             except httpx.TransportError as exc:
                 await self._async_sleep_fn(self._handle_transport_error(exc, attempt))
                 continue

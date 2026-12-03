@@ -61,13 +61,17 @@ def _build_rule_descriptor(
 def _build_artifact_location(file_path: str) -> dict[str, str]:
     """Normalize a finding file path into a SARIF artifactLocation object."""
     normalized = file_path.replace("\\", "/")
+    if normalized.startswith("//") and len(normalized) > 2 and normalized[2] != "/":
+        unc_path = normalized.lstrip("/")
+        return {"uri": f"file://{quote(unc_path, safe=':/')}"}
+
     path_obj = Path(file_path)
     if path_obj.is_absolute():
         return {"uri": path_obj.resolve().as_uri()}
     if PurePosixPath(normalized).is_absolute():
-        return {"uri": f"file://{quote(normalized)}"}
+        return {"uri": f"file://{quote(PurePosixPath(normalized).as_posix(), safe=':/')}"}
     if PureWindowsPath(file_path).is_absolute():
-        return {"uri": f"file:///{quote(normalized.lstrip('/'))}"}
+        return {"uri": f"file:///{quote(normalized.lstrip('/'), safe=':/')}"}
 
     relative_uri = PurePosixPath(normalized).as_posix()
     return {"uri": relative_uri, "uriBaseId": "%SRCROOT%"}

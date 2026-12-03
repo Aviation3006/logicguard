@@ -40,21 +40,21 @@ def _read_source_text(
         normalized = file_path.replace("\\", "/")
         if normalized in file_sources:
             return file_sources[normalized]
+        for key, value in file_sources.items():
+            if key.replace("\\", "/") == normalized:
+                return value
 
     if "\x00" in file_path:
         return None
 
     raw_path = Path(file_path)
     try:
-        if raw_path.is_absolute():
-            candidate = raw_path.resolve()
-            if repo_root is not None and not candidate.is_relative_to(repo_root.resolve()):
-                return None
-        else:
-            base_root = (repo_root if repo_root is not None else Path.cwd()).resolve()
-            candidate = (base_root / raw_path).resolve()
-            if not candidate.is_relative_to(base_root):
-                return None
+        base_root = (repo_root if repo_root is not None else Path.cwd()).resolve()
+        candidate = (
+            raw_path.resolve() if raw_path.is_absolute() else (base_root / raw_path).resolve()
+        )
+        if not candidate.is_relative_to(base_root):
+            return None
 
         if not candidate.is_file():
             return None
@@ -134,7 +134,7 @@ def _build_summary_table(result: ScanResult) -> Table:
     table.add_row("Findings", str(len(result.findings)))
     table.add_row("Files scanned", str(result.files_scanned))
     table.add_row("Candidates evaluated", str(result.candidates_evaluated))
-    table.add_row("Provider", result.provider)
+    table.add_row("Provider", Text(result.provider))
     table.add_row("Duration", f"{result.duration_ms:.1f} ms")
     return table
 

@@ -1,6 +1,7 @@
 import io
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from logicguard.core.models import Finding, ScanResult, Severity
@@ -171,4 +172,80 @@ def test_format_terminal_preserves_bracketed_route_path_in_panel_title() -> None
     )
     panel_top_border = rendered.splitlines()[0]
     assert "src/app/users/[id]/route.ts:2-3" in panel_top_border
+
+
+def test_format_terminal_blocks_external_absolute_path_when_repo_root_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    inside = workspace / "local.py"
+    inside.write_text("SAFE_LOCAL = 'ok'\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_secret.py"
+    outside.write_text("EXTERNAL_SECRET = 'do-not-leak'\n", encoding="utf-8")
+
+    monkeypatch.chdir(workspace)
+    inside_finding = Finding(
+        rule_id="r-in",
+        title="Inside cwd",
+        severity=Severity.LOW,
+        confidence=0.7,
+        file_path=str(inside),
+        start_line=1,
+        end_line=1,
+        explanation="Inside cwd.",
+        remediation="Keep.",
+    )
+    outside_finding = Finding(
+        rule_id="r-out",
+        title="Outside cwd",
+        severity=Severity.HIGH,
+        confidence=0.9,
+        file_path=str(outside),
+        start_line=1,
+        end_line=1,
+        explanation="Outside cwd.",
+        remediation="Block.",
+    )
+    rendered = format_terminal(
+        ScanResult(
+            findings=[inside_finding, outside_finding],
+            files_scanned=2,
+            candidates_evaluated=2,
+            provider="offline-ast",
+            duration_ms=1.0,
+        )
+    )
+    assert "SAFE_LOCAL" in rendered
+    assert "EXTERNAL_SECRET" not in rendered
+    assert "[source unavailable]" in rendered
+
+
+def test_format_terminal_handles_backslash_file_sources_and_provider_brackets() -> None:
+    finding = Finding(
+        rule_id="r-win",
+        title="Backslash lookup",
+        severity=Severity.MEDIUM,
+        confidence=0.8,
+        file_path="src/sub/api.py",
+        start_line=1,
+        end_line=2,
+        explanation="Check.",
+        remediation="Fix.",
+    )
+    rendered = format_terminal(
+        ScanResult(
+            findings=[finding],
+            files_scanned=1,
+            candidates_evaluated=1,
+            provider="custom/[v1]",
+            duration_ms=1.0,
+        ),
+        file_sources={r"src\sub\api.py": "first_line()\nsecond_line()\n"},
+    )
+    assert "first_line()" in rendered
+    assert "second_line()" in rendered
+    assert "[source unavailable]" not in rendered
+    assert "custom/[v1]" in rendered
 

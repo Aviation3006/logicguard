@@ -201,3 +201,9 @@ def test_openrouter_non_400_does_not_fallback_and_bad_fallback_json_raises() -> 
     )
     with pytest.raises(ProviderResponseError):
         provider_bad.verify(ctx, _Rule())
+
+
+def test_openrouter_invalid_temperature_raises_config_error() -> None:
+    for bad_temp in (-0.1, float("nan"), float("inf"), True, False):
+        with pytest.raises(ProviderConfigError):
+            OpenRouterProvider(api_key="or-key", temperature=bad_temp)

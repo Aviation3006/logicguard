@@ -156,6 +156,7 @@ def test_ollama_safe_response_returns_none() -> None:
         {"message": {}},
         {"message": {"role": "assistant", "content": 123}},
         {"message": {"role": "assistant", "content": ""}},
+        {"message": {"role": "assistant", "content": "   \n\t "}},
     ],
 )
 def test_ollama_missing_or_non_string_message_content_raises_error(
@@ -173,8 +174,13 @@ def test_ollama_invalid_generation_options_raise_config_error() -> None:
     with pytest.raises(ProviderConfigError):
         OllamaProvider(num_ctx=0)
     with pytest.raises(ProviderConfigError):
+        OllamaProvider(num_ctx=True)
+    with pytest.raises(ProviderConfigError):
         OllamaProvider(num_predict=0)
     with pytest.raises(ProviderConfigError):
-        OllamaProvider(temperature=-0.1)
+        OllamaProvider(num_predict=True)
+    for bad_temp in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ProviderConfigError):
+            OllamaProvider(temperature=bad_temp)
     with pytest.raises(ProviderConfigError):
         OllamaProvider(keep_alive="   ")

@@ -1,7 +1,5 @@
 """Anthropic Messages API provider using forced tool_use for structured verification."""
 
-import math
-import os
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
 
@@ -15,6 +13,8 @@ from logicguard.providers.base import (
     ProviderResponseError,
     VerificationResponse,
     build_strict_json_schema,
+    resolve_api_key,
+    validate_temperature,
 )
 from logicguard.rules.base import BaseRule
 
@@ -51,16 +51,12 @@ class AnthropicProvider(HTTPJSONProvider):
         sleep_fn: Callable[[float], None] | None = None,
         async_sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
-        raw_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
-        cleaned_key = raw_key.strip()
-        if not cleaned_key:
-            raise ProviderConfigError(
-                "Anthropic API key is required (pass api_key or set ANTHROPIC_API_KEY)"
-            )
-        if max_tokens <= 0:
+        cleaned_key = resolve_api_key(
+            api_key, env_var="ANTHROPIC_API_KEY", provider_name="Anthropic"
+        )
+        if isinstance(max_tokens, bool) or max_tokens <= 0:
             raise ProviderConfigError("Anthropic max_tokens must be positive")
-        if not math.isfinite(temperature) or temperature < 0.0:
-            raise ProviderConfigError("Anthropic temperature must be a non-negative finite number")
+        validated_temperature = validate_temperature(temperature, provider_name="Anthropic")
 
         super().__init__(
             model=model,
@@ -79,7 +75,7 @@ class AnthropicProvider(HTTPJSONProvider):
         )
         self._api_key = cleaned_key
         self.max_tokens = max_tokens
-        self.temperature = temperature
+        self.temperature = validated_temperature
         self._schema = build_strict_json_schema(VerificationResponse)
 
     def _build_request(

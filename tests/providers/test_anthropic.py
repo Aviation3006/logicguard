@@ -124,3 +124,12 @@ def test_anthropic_missing_tool_use_or_invalid_schema_raises_response_error() ->
     )
     with pytest.raises(ProviderResponseError):
         bad_provider.verify(ctx, _Rule())
+
+
+def test_anthropic_invalid_options_raise_config_error() -> None:
+    for bad_tokens in (0, -1, True, False):
+        with pytest.raises(ProviderConfigError):
+            AnthropicProvider(api_key="ant-key", max_tokens=bad_tokens)
+    for bad_temp in (-0.1, float("nan"), float("inf"), True, False):
+        with pytest.raises(ProviderConfigError):
+            AnthropicProvider(api_key="ant-key", temperature=bad_temp)

@@ -125,6 +125,7 @@ def test_offline_ast_provider_synthesizes_finding_and_coerces_blank_cwe() -> Non
         function_name="ping",
         source_snippet="def ping(): return 'ok'",
     )
+    assert asyncio.run(provider.averify(matched_ctx, rule)) == finding
     assert asyncio.run(provider.averify(unmatched_ctx, rule)) is None
 
 
@@ -185,7 +186,7 @@ def test_http_json_provider_exponential_backoff_on_429_and_5xx() -> None:
             return httpx.Response(503, json={"error": "unavailable"})
         return httpx.Response(200, json={"is_vulnerable": False, "finding": None})
 
-    provider = _EchoHTTPProvider(
+    with _EchoHTTPProvider(
         model="test-model",
         base_url="https://example.test/",
         max_retries=3,
@@ -193,10 +194,10 @@ def test_http_json_provider_exponential_backoff_on_429_and_5xx() -> None:
         jitter=False,
         transport=httpx.MockTransport(handler),
         sleep_fn=delays.append,
-    )
-    assert provider.provider_id == "echo:test-model"
-    assert provider.base_url == "https://example.test"
-    assert provider.verify(_sample_context(), _DummyRule()) is None
+    ) as provider:
+        assert provider.provider_id == "echo:test-model"
+        assert provider.base_url == "https://example.test"
+        assert provider.verify(_sample_context(), _DummyRule()) is None
     assert attempts == 3
     assert delays == [0.5, 1.0]
 
@@ -212,19 +213,22 @@ def test_http_json_provider_exhausted_429_raises_rate_limit_and_400_no_retry() -
     async def no_sleep(_: float) -> None:
         return None
 
-    provider_429 = _EchoHTTPProvider(
-        model="test-model",
-        base_url="https://example.test",
-        max_retries=2,
-        backoff_base=0.1,
-        jitter=False,
-        async_transport=httpx.MockTransport(always_429),
-        async_sleep_fn=no_sleep,
-    )
+    async def run_429() -> None:
+        async with _EchoHTTPProvider(
+            model="test-model",
+            base_url="https://example.test",
+            max_retries=2,
+            backoff_base=0.1,
+            jitter=False,
+            async_transport=httpx.MockTransport(always_429),
+            async_sleep_fn=no_sleep,
+        ) as provider_429:
+            with pytest.raises(ProviderRateLimitError) as exc_429:
+                await provider_429.averify(ctx, _DummyRule())
+            assert exc_429.value.status_code == 429
+
     ctx = _sample_context()
-    with pytest.raises(ProviderRateLimitError) as exc_429:
-        asyncio.run(provider_429.averify(ctx, _DummyRule()))
-    assert exc_429.value.status_code == 429
+    asyncio.run(run_429())
     assert attempts_429 == 3
 
     attempts_400 = 0
@@ -234,15 +238,15 @@ def test_http_json_provider_exhausted_429_raises_rate_limit_and_400_no_retry() -
         attempts_400 += 1
         return httpx.Response(400, json={"error": "bad request"})
 
-    provider_400 = _EchoHTTPProvider(
+    with _EchoHTTPProvider(
         model="test-model",
         base_url="https://example.test",
         max_retries=3,
         transport=httpx.MockTransport(always_400),
-    )
-    with pytest.raises(ProviderResponseError) as exc_400:
-        provider_400.verify(ctx, _DummyRule())
-    assert exc_400.value.status_code == 400
+    ) as provider_400:
+        with pytest.raises(ProviderResponseError) as exc_400:
+            provider_400.verify(ctx, _DummyRule())
+        assert exc_400.value.status_code == 400
     assert attempts_400 == 1
 
 
@@ -278,7 +282,7 @@ def test_http_json_provider_retry_after_cap_and_transport_error_retry() -> None:
             },
         )
 
-    provider = _EchoHTTPProvider(
+    with _EchoHTTPProvider(
         model="test-model",
         base_url="https://example.test",
         max_retries=3,
@@ -287,8 +291,8 @@ def test_http_json_provider_retry_after_cap_and_transport_error_retry() -> None:
         jitter=False,
         transport=httpx.MockTransport(handler),
         sleep_fn=delays.append,
-    )
-    finding = provider.verify(_sample_context(), _DummyRule())
+    ) as provider:
+        finding = provider.verify(_sample_context(), _DummyRule())
     assert type(finding) is Finding
     assert finding.rule_id == "dummy-auth"
     assert attempts == 4
@@ -299,7 +303,7 @@ def test_http_json_provider_exhausted_5xx_and_transport_errors_and_invalid_json(
     def always_500(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="server error")
 
-    provider_500 = _EchoHTTPProvider(
+    with _EchoHTTPProvider(
         model="m",
         base_url="https://example.test",
         max_retries=1,
@@ -307,15 +311,15 @@ def test_http_json_provider_exhausted_5xx_and_transport_errors_and_invalid_json(
         jitter=False,
         transport=httpx.MockTransport(always_500),
         sleep_fn=lambda _: None,
-    )
-    with pytest.raises(ProviderResponseError) as exc_500:
-        provider_500.verify(_sample_context(), _DummyRule())
-    assert exc_500.value.status_code == 500
+    ) as provider_500:
+        with pytest.raises(ProviderResponseError) as exc_500:
+            provider_500.verify(_sample_context(), _DummyRule())
+        assert exc_500.value.status_code == 500
 
     def always_transport_err(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out", request=request)
 
-    provider_net = _EchoHTTPProvider(
+    with _EchoHTTPProvider(
         model="m",
         base_url="https://example.test",
         max_retries=1,
@@ -323,20 +327,22 @@ def test_http_json_provider_exhausted_5xx_and_transport_errors_and_invalid_json(
         jitter=False,
         transport=httpx.MockTransport(always_transport_err),
         sleep_fn=lambda _: None,
-    )
-    with pytest.raises(ProviderResponseError) as exc_net:
-        provider_net.verify(_sample_context(), _DummyRule())
-    assert exc_net.value.status_code is None
+    ) as provider_net:
+        with pytest.raises(ProviderResponseError) as exc_net:
+            provider_net.verify(_sample_context(), _DummyRule())
+        assert exc_net.value.status_code is None
 
     def bad_json_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"{not-json")
 
-    provider_bad_json = _EchoHTTPProvider(
-        model="m",
-        base_url="https://example.test",
-        transport=httpx.MockTransport(bad_json_handler),
-    )
-    with pytest.raises(ProviderResponseError):
+    with (
+        _EchoHTTPProvider(
+            model="m",
+            base_url="https://example.test",
+            transport=httpx.MockTransport(bad_json_handler),
+        ) as provider_bad_json,
+        pytest.raises(ProviderResponseError),
+    ):
         provider_bad_json.verify(_sample_context(), _DummyRule())
 
 
@@ -434,4 +440,118 @@ def test_create_provider_factory_dispatches_and_offline_overrides(
 
     with pytest.raises(ProviderConfigError):
         create_provider("unknown-provider")
+
+
+def test_http_json_provider_invalid_url_raises_config_error_sync_and_async() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"is_vulnerable": False, "finding": None})
+
+    async def run() -> None:
+        async with _EchoHTTPProvider(
+            model="m",
+            base_url="http://[::1",
+            transport=httpx.MockTransport(handler),
+            async_transport=httpx.MockTransport(handler),
+        ) as provider:
+            with pytest.raises(ProviderConfigError, match="invalid URL"):
+                provider.verify(_sample_context(), _DummyRule())
+            with pytest.raises(ProviderConfigError, match="invalid URL"):
+                await provider.averify(_sample_context(), _DummyRule())
+
+    asyncio.run(run())
+
+
+def test_http_json_provider_non_object_json_payload_and_client_ownership() -> None:
+    def array_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])
+
+    with (
+        _EchoHTTPProvider(
+            model="m",
+            base_url="https://example.test",
+            transport=httpx.MockTransport(array_handler),
+        ) as provider,
+        pytest.raises(ProviderResponseError, match="non-object JSON payload"),
+    ):
+        provider.verify(_sample_context(), _DummyRule())
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"is_vulnerable": False, "finding": None})
+
+    ext_client = httpx.Client(transport=httpx.MockTransport(ok_handler))
+    ext_async_client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+
+    async def run_ownership() -> None:
+        provider_ext = _EchoHTTPProvider(
+            model="m",
+            base_url="https://example.test",
+            client=ext_client,
+            async_client=ext_async_client,
+        )
+        assert provider_ext.verify(_sample_context(), _DummyRule()) is None
+        assert await provider_ext.averify(_sample_context(), _DummyRule()) is None
+        provider_ext.close()
+        await provider_ext.aclose()
+        assert not ext_client.is_closed
+        assert not ext_async_client.is_closed
+        await ext_async_client.aclose()
+
+        provider_owned = _EchoHTTPProvider(
+            model="m",
+            base_url="https://example.test",
+            transport=httpx.MockTransport(ok_handler),
+            async_transport=httpx.MockTransport(ok_handler),
+        )
+        assert provider_owned.verify(_sample_context(), _DummyRule()) is None
+        assert await provider_owned.averify(_sample_context(), _DummyRule()) is None
+        assert provider_owned._client is not None
+        assert provider_owned._async_client is not None
+        provider_owned.close()
+        await provider_owned.aclose()
+        assert provider_owned._client is None
+        assert provider_owned._async_client is None
+
+    try:
+        asyncio.run(run_ownership())
+    finally:
+        ext_client.close()
+
+
+def test_provider_validation_helpers_bool_rejection_and_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logicguard.providers as providers_pkg
+    from logicguard.providers.base import resolve_api_key, validate_temperature
+
+    assert "DEFAULT_ANTHROPIC_TIMEOUT" in providers_pkg.__all__
+    assert "DEFAULT_OPENROUTER_TIMEOUT" in providers_pkg.__all__
+
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "  env-secret  ")
+    assert (
+        resolve_api_key(None, env_var="TEST_PROVIDER_KEY", provider_name="Test")
+        == "env-secret"
+    )
+    assert (
+        resolve_api_key("  direct-secret ", env_var="TEST_PROVIDER_KEY", provider_name="Test")
+        == "direct-secret"
+    )
+    with pytest.raises(ProviderConfigError):
+        resolve_api_key("   ", env_var="TEST_PROVIDER_KEY", provider_name="Test")
+    monkeypatch.delenv("TEST_PROVIDER_KEY", raising=False)
+    with pytest.raises(ProviderConfigError):
+        resolve_api_key(None, env_var="TEST_PROVIDER_KEY", provider_name="Test")
+
+    assert validate_temperature(0, provider_name="Test") == 0.0
+    assert validate_temperature(0.7, provider_name="Test") == 0.7
+    for bad_temp in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ProviderConfigError):
+            validate_temperature(bad_temp, provider_name="Test")
+
+    for bad_retries in (True, False, -1):
+        with pytest.raises(ProviderConfigError):
+            _EchoHTTPProvider(
+                model="m",
+                base_url="https://example.test",
+                max_retries=bad_retries,
+            )
 

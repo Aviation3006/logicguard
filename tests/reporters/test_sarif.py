@@ -1,5 +1,7 @@
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+import pytest
 
 from logicguard import __version__
 from logicguard.core.models import Finding, RuleContext, ScanResult, Severity
@@ -182,3 +184,57 @@ def test_format_json_serializes_scan_result() -> None:
     assert parsed["files_scanned"] == 1
     assert parsed["provider"] == "offline-ast"
     assert parsed["findings"] == []
+
+
+def test_sarif_preserves_windows_drive_colon_on_posix_and_handles_unc_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _finding(file_path: str) -> Finding:
+        return Finding(
+            rule_id="r1",
+            title="Issue",
+            severity=Severity.LOW,
+            confidence=0.8,
+            file_path=file_path,
+            start_line=1,
+            end_line=1,
+            explanation="Exp.",
+            remediation="Rem.",
+        )
+
+    posix_and_unc_result = ScanResult(
+        findings=[
+            _finding(r"\\fileserver\share\src\app.py"),
+            _finding("//fileserver/share/src/my app.py"),
+            _finding("/opt/app/my file.py"),
+        ],
+        files_scanned=3,
+        candidates_evaluated=3,
+        provider="offline-ast",
+        duration_ms=1.0,
+    )
+    report = build_sarif_report(posix_and_unc_result)
+    locs = [
+        item["locations"][0]["physicalLocation"]["artifactLocation"]
+        for item in report["runs"][0]["results"]
+    ]
+    assert locs == [
+        {"uri": "file://fileserver/share/src/app.py"},
+        {"uri": "file://fileserver/share/src/my%20app.py"},
+        {"uri": "file:///opt/app/my%20file.py"},
+    ]
+
+    monkeypatch.setattr("logicguard.reporters.sarif.Path", PurePosixPath)
+    win_on_posix_result = ScanResult(
+        findings=[_finding(r"C:\Users\dev\my app.py")],
+        files_scanned=1,
+        candidates_evaluated=1,
+        provider="offline-ast",
+        duration_ms=1.0,
+    )
+    cross_report = build_sarif_report(win_on_posix_result)
+    cross_locs = [
+        item["locations"][0]["physicalLocation"]["artifactLocation"]
+        for item in cross_report["runs"][0]["results"]
+    ]
+    assert cross_locs == [{"uri": "file:///C:/Users/dev/my%20app.py"}]

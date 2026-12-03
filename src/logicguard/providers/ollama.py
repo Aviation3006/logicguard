@@ -1,6 +1,5 @@
 """Local Ollama provider tuned for 6GB VRAM quantized 7B-8B models."""
 
-import math
 import os
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
@@ -15,6 +14,7 @@ from logicguard.providers.base import (
     ProviderResponseError,
     VerificationResponse,
     build_strict_json_schema,
+    validate_temperature,
 )
 from logicguard.rules.base import BaseRule
 
@@ -65,12 +65,11 @@ class OllamaProvider(HTTPJSONProvider):
         sleep_fn: Callable[[float], None] | None = None,
         async_sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
-        if num_ctx <= 0:
+        if isinstance(num_ctx, bool) or num_ctx <= 0:
             raise ProviderConfigError("Ollama num_ctx must be positive")
-        if num_predict <= 0:
+        if isinstance(num_predict, bool) or num_predict <= 0:
             raise ProviderConfigError("Ollama num_predict must be positive")
-        if not math.isfinite(temperature) or temperature < 0.0:
-            raise ProviderConfigError("Ollama temperature must be a non-negative finite number")
+        validated_temperature = validate_temperature(temperature, provider_name="Ollama")
         cleaned_keep_alive = keep_alive.strip()
         if not cleaned_keep_alive:
             raise ProviderConfigError("Ollama keep_alive must not be blank")
@@ -93,7 +92,7 @@ class OllamaProvider(HTTPJSONProvider):
         )
         self.num_ctx = num_ctx
         self.num_predict = num_predict
-        self.temperature = temperature
+        self.temperature = validated_temperature
         self.keep_alive = cleaned_keep_alive
         self._schema = build_strict_json_schema(VerificationResponse)
 

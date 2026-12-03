@@ -1,5 +1,6 @@
 """Typer CLI entry point for LogicGuard (`scan`, `diff`, `rules`)."""
 
+import os
 import subprocess
 from collections.abc import Callable, Sequence
 from enum import StrEnum
@@ -96,13 +97,17 @@ def should_fail(findings: Sequence[Finding], fail_on: FailOnLevel) -> bool:
     return any(SEVERITY_RANK[finding.severity] >= threshold for finding in findings)
 
 
-def _run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_git(args: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     """Execute a git command, raising RuntimeError when git is unavailable."""
+    if cwd is not None and not cwd.exists():
+        raise FileNotFoundError(f"Working directory does not exist: {cwd}")
     cmd = ["git", *args]
+    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
     try:
         return subprocess.run(
             cmd,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -240,9 +245,15 @@ def _run_guarded(action: Callable[[], int]) -> None:
     """Execute a CLI command body, mapping runtime and config failures to exit code 2."""
     try:
         exit_code = action()
-    except ProviderError as exc:
-        _exit_with_error(exc)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (
+        ProviderError,
+        ImportError,
+        SyntaxError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as exc:
         _exit_with_error(exc)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
@@ -288,6 +299,13 @@ def scan(
     def _action() -> int:
         if not target.exists():
             raise FileNotFoundError(f"Scan target does not exist: {target}")
+        resolved_cwd = Path.cwd().resolve()
+        resolved_target = target.resolve()
+        scan_root = (
+            resolved_cwd
+            if resolved_target.is_relative_to(resolved_cwd)
+            else (resolved_target if resolved_target.is_dir() else resolved_target.parent)
+        )
         return _execute_scan(
             output_format=output_format,
             output=output,
@@ -295,7 +313,7 @@ def scan(
             provider_choice=provider,
             model=model,
             offline_only=offline_only,
-            scan_fn=lambda engine: (engine.scan_path(target), None),
+            scan_fn=lambda engine: (engine.scan_path(target), scan_root),
         )
 
     _run_guarded(_action)

@@ -1,6 +1,6 @@
 import asyncio
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 
@@ -357,10 +357,10 @@ def test_engine_scan_path_single_file_and_relative_cwd_formatting(
     registry.register(_AdminRule())
     engine = LogicGuardEngine(OfflineASTProvider(), registry=registry)
 
-    # When outside cwd, falls back to POSIX path string.
+    # When outside cwd, falls back to resolved absolute POSIX path string.
     outside_res = engine.scan_path(py_file)
     assert outside_res.files_scanned == 1
-    assert outside_res.findings[0].file_path == py_file.as_posix()
+    assert outside_res.findings[0].file_path == py_file.resolve().as_posix()
 
     # Unsupported single file returns 0 files scanned and no findings.
     md_res = engine.scan_path(md_file)
@@ -437,3 +437,85 @@ def test_engine_ascan_contexts_enforces_concurrency_and_propagates_errors() -> N
     )
     with pytest.raises(ProviderResponseError, match="boom"):
         asyncio.run(failing_engine.ascan_contexts(contexts, files_scanned=5))
+
+
+def test_engine_scan_path_resolves_relative_outside_cwd_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "external"
+    outside.mkdir()
+    target = outside / "svc.py"
+    target.write_text("def admin_ext():\n    pass\n", encoding="utf-8")
+
+    monkeypatch.chdir(workspace)
+    registry = RuleRegistry()
+    registry.register(_AdminRule())
+    engine = LogicGuardEngine(OfflineASTProvider(), registry=registry)
+    res = engine.scan_path(Path("../external/svc.py"))
+    assert res.files_scanned == 1
+    assert len(res.findings) == 1
+    assert res.findings[0].file_path == target.resolve().as_posix()
+    assert not res.findings[0].file_path.startswith("../")
+
+
+def test_engine_scan_contexts_rejects_negative_files_scanned_upfront() -> None:
+    class _NeverCallProvider(BaseProvider):
+        provider_name: ClassVar[str] = "never"
+        model = "m"
+
+        def verify(self, context: RuleContext, rule: BaseRule) -> Finding | None:
+            raise AssertionError("provider must not be invoked for negative files_scanned")
+
+        async def averify(self, context: RuleContext, rule: BaseRule) -> Finding | None:
+            raise AssertionError("provider must not be invoked for negative files_scanned")
+
+    registry = RuleRegistry()
+    registry.register(_AdminRule())
+    engine = LogicGuardEngine(_NeverCallProvider(), registry=registry)
+    ctx = RuleContext(
+        file_path="app.py",
+        language="python",
+        function_name="admin_op",
+        source_snippet="def admin_op(): pass",
+    )
+
+    with pytest.raises(ValueError, match="files_scanned"):
+        engine.scan_contexts([ctx], files_scanned=-1)
+    with pytest.raises(ValueError, match="files_scanned"):
+        asyncio.run(engine.ascan_contexts([ctx], files_scanned=-1))
+
+
+def test_engine_scan_diff_excludes_unreadable_files_from_files_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    blocked = repo / "routes.py"
+    blocked.write_text("def admin_op():\n    pass\n", encoding="utf-8")
+    blocked_resolved = blocked.resolve()
+
+    orig_open = Path.open
+
+    def guarded_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.resolve() == blocked_resolved:
+            raise PermissionError("unreadable")
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    diff = (
+        "diff --git a/routes.py b/routes.py\n"
+        "--- a/routes.py\n"
+        "+++ b/routes.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def admin_op():\n"
+        "+    pass\n"
+    )
+    registry = RuleRegistry()
+    registry.register(_AdminRule())
+    engine = LogicGuardEngine(OfflineASTProvider(), registry=registry)
+    res = engine.scan_diff(diff, repo_root=repo)
+    assert res.files_scanned == 0
+    assert res.candidates_evaluated == 0
+    assert res.findings == []

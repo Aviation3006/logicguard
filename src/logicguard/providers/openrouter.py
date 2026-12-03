@@ -1,7 +1,5 @@
 """OpenRouter chat completions provider with strict JSON schema and 400 fallback."""
 
-import math
-import os
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
 
@@ -11,26 +9,17 @@ from logicguard.core.models import Finding, RuleContext
 from logicguard.providers.base import (
     SYSTEM_PROMPT,
     HTTPJSONProvider,
-    ProviderConfigError,
     ProviderResponseError,
     VerificationResponse,
     build_strict_json_schema,
+    resolve_api_key,
+    validate_temperature,
 )
 from logicguard.rules.base import BaseRule
 
 DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_TIMEOUT = 60.0
-
-
-def _resolve_api_key(api_key: str | None, env_var: str, label: str) -> str:
-    raw = api_key if api_key is not None else os.environ.get(env_var, "")
-    cleaned = raw.strip()
-    if not cleaned:
-        raise ProviderConfigError(
-            f"{label} API key is required (pass api_key or set {env_var})"
-        )
-    return cleaned
 
 
 def _strip_markdown_fences(raw: str) -> str:
@@ -73,9 +62,10 @@ class OpenRouterProvider(HTTPJSONProvider):
         sleep_fn: Callable[[float], None] | None = None,
         async_sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
-        resolved_key = _resolve_api_key(api_key, "OPENROUTER_API_KEY", "OpenRouter")
-        if not math.isfinite(temperature) or temperature < 0.0:
-            raise ProviderConfigError("OpenRouter temperature must be a non-negative finite number")
+        resolved_key = resolve_api_key(
+            api_key, env_var="OPENROUTER_API_KEY", provider_name="OpenRouter"
+        )
+        validated_temperature = validate_temperature(temperature, provider_name="OpenRouter")
 
         super().__init__(
             model=model,
@@ -93,7 +83,7 @@ class OpenRouterProvider(HTTPJSONProvider):
             async_sleep_fn=async_sleep_fn,
         )
         self._api_key = resolved_key
-        self.temperature = temperature
+        self.temperature = validated_temperature
         self._schema = build_strict_json_schema(VerificationResponse)
 
     def _build_chat_request(

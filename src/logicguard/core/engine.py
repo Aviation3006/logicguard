@@ -96,7 +96,10 @@ def _can_resolve_diff_source(
     if not candidate.is_relative_to(resolved_root):
         return False
     try:
-        return candidate.is_file()
+        if not candidate.is_file():
+            return False
+        with candidate.open("rb"):
+            return True
     except (OSError, ValueError):
         return False
 
@@ -133,25 +136,29 @@ def _format_scanned_path(path: Path) -> str:
         return path.as_posix()
     if resolved_path.is_relative_to(resolved_cwd):
         return resolved_path.relative_to(resolved_cwd).as_posix()
-    return path.as_posix()
+    return resolved_path.as_posix()
 
 
-def _collect_target_files(target: Path) -> list[Path]:
-    """Collect supported source files from a file or directory, pruning IGNORED_DIRS."""
+def _collect_target_files(target: Path) -> list[tuple[Path, str]]:
+    """Collect `(path, language)` tuples for supported files, pruning IGNORED_DIRS."""
     if not target.exists():
         raise FileNotFoundError(f"Scan target does not exist: {target}")
     if target.is_file():
-        return [target] if detect_language(target) is not None else []
+        language = detect_language(target)
+        return [(target, language)] if language is not None else []
     if not target.is_dir():
         return []
 
-    collected: list[Path] = []
+    collected: list[tuple[Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(target):
         dirnames[:] = sorted(name for name in dirnames if name not in IGNORED_DIRS)
         for filename in sorted(filenames):
             candidate = Path(dirpath) / filename
-            if candidate.is_file() and detect_language(candidate) is not None:
-                collected.append(candidate)
+            if not candidate.is_file():
+                continue
+            language = detect_language(candidate)
+            if language is not None:
+                collected.append((candidate, language))
     return collected
 
 
@@ -284,10 +291,7 @@ class LogicGuardEngine:
         files = _collect_target_files(Path(target))
         contexts: list[RuleContext] = []
         files_scanned = 0
-        for file_path in files:
-            language = detect_language(file_path)
-            if language is None:
-                continue
+        for file_path, language in files:
             source = file_path.read_text(encoding="utf-8", errors="replace")
             display_path = _format_scanned_path(file_path)
             contexts.extend(extract_rule_contexts(source, language, file_path=display_path))
@@ -296,6 +300,8 @@ class LogicGuardEngine:
 
     def scan_contexts(self, contexts: Sequence[RuleContext], *, files_scanned: int) -> ScanResult:
         """Synchronously evaluate pre-extracted RuleContext objects."""
+        if files_scanned < 0:
+            raise ValueError("files_scanned must be non-negative")
         return self._scan_contexts(
             contexts,
             files_scanned=files_scanned,
@@ -306,6 +312,8 @@ class LogicGuardEngine:
         self, contexts: Sequence[RuleContext], *, files_scanned: int
     ) -> ScanResult:
         """Asynchronously evaluate pre-extracted RuleContext objects with bounded concurrency."""
+        if files_scanned < 0:
+            raise ValueError("files_scanned must be non-negative")
         return await self._ascan_contexts(
             contexts,
             files_scanned=files_scanned,

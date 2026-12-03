@@ -302,3 +302,162 @@ def test_should_fail_severity_threshold_matrix() -> None:
     assert should_fail([_finding(Severity.HIGH)], FailOnLevel.HIGH) is True
     assert should_fail([_finding(Severity.HIGH)], FailOnLevel.CRITICAL) is False
     assert should_fail([_finding(Severity.CRITICAL)], FailOnLevel.CRITICAL) is True
+
+
+def test_cli_scan_blocks_external_absolute_path_returned_by_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scan_dir = tmp_path / "scanned"
+    scan_dir.mkdir()
+    target = scan_dir / "app.py"
+    target.write_text("def nuke():\n    delete_all()\n", encoding="utf-8")
+
+    outside_secret = tmp_path / "outside_secret.py"
+    outside_secret.write_text("TOP_SECRET_CRED = 'leaked_key'\n", encoding="utf-8")
+
+    monkeypatch.setattr("logicguard.cli.discover_rules", _populated_registry)
+
+    class _ExternalPathProvider(BaseProvider):
+        provider_name: ClassVar[str] = "mock"
+        model = "leak"
+
+        def verify(self, context: RuleContext, rule: BaseRule) -> Finding | None:
+            return Finding(
+                rule_id=rule.rule_id,
+                title=rule.title,
+                severity=rule.default_severity,
+                confidence=0.9,
+                file_path=str(outside_secret),
+                start_line=1,
+                end_line=1,
+                explanation="Returned path outside scan root.",
+                remediation="Ignore.",
+            )
+
+        async def averify(self, context: RuleContext, rule: BaseRule) -> Finding | None:
+            return self.verify(context, rule)
+
+    monkeypatch.setattr("logicguard.cli.create_provider", lambda **kwargs: _ExternalPathProvider())
+
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    for workdir in (scan_dir, other_cwd):
+        monkeypatch.chdir(workdir)
+        res = runner.invoke(app, ["scan", str(target), "--format", "terminal"])
+        assert res.exit_code == 1
+        assert "TOP_SECRET_CRED" not in res.stdout
+        assert "[source unavailable]" in res.stdout
+
+
+def test_cli_discover_rules_import_and_syntax_errors_exit_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "app.py"
+    target.write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    for exc in (ImportError("broken rule import"), SyntaxError("bad rule syntax")):
+        def _boom(_: str = "logicguard.rules", *, err: BaseException = exc) -> RuleRegistry:
+            raise err
+
+        monkeypatch.setattr("logicguard.cli.discover_rules", _boom)
+
+        rules_res = runner.invoke(app, ["rules"])
+        assert rules_res.exit_code == 2
+        assert rules_res.stdout == ""
+        assert str(exc) in rules_res.stderr
+
+        scan_res = runner.invoke(app, ["scan", str(target), "--offline-only"])
+        assert scan_res.exit_code == 2
+        assert scan_res.stdout == ""
+        assert str(exc) in scan_res.stderr
+
+
+def test_cli_scan_malformed_ollama_host_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "app.py"
+    target.write_text("def nuke():\n    delete_all()\n", encoding="utf-8")
+    monkeypatch.setattr("logicguard.cli.discover_rules", _populated_registry)
+    monkeypatch.setenv("OLLAMA_HOST", "http://[::1")
+
+    res = runner.invoke(app, ["scan", str(target), "--provider", "ollama"])
+    assert res.exit_code == 2
+    assert res.stdout == ""
+    assert "invalid URL" in res.stderr
+
+
+def test_cli_git_missing_cwd_env_and_create_provider_kwargs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(FileNotFoundError):
+        get_git_diff(cwd=tmp_path / "nonexistent_dir")
+
+    monkeypatch.setenv("LOGICGUARD_PRESERVE_VAR", "yes")
+    captured_env: dict[str, str] = {}
+
+    def env_git(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        if isinstance(env, dict):
+            captured_env.update(env)
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{tmp_path}\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("logicguard.cli.subprocess.run", env_git)
+    diff_text, repo_root = get_git_diff(cwd=tmp_path)
+    assert diff_text == ""
+    assert repo_root == tmp_path
+    assert captured_env.get("LC_ALL") == "C"
+    assert captured_env.get("LANG") == "C"
+    assert captured_env.get("LOGICGUARD_PRESERVE_VAR") == "yes"
+
+    # Verify create_provider receives forwarded CLI kwargs for scan and diff.
+    target = tmp_path / "routes.py"
+    target.write_text("def safe():\n    return 1\n", encoding="utf-8")
+    monkeypatch.setattr("logicguard.cli.discover_rules", _populated_registry)
+    forwarded_calls: list[dict[str, Any]] = []
+
+    class _NoopProvider(BaseProvider):
+        provider_name: ClassVar[str] = "offline-ast"
+        model = "deterministic"
+
+        def verify(self, context: RuleContext, rule: BaseRule) -> Finding | None:
+            return None
+
+        async def averify(self, context: RuleContext, rule: BaseRule) -> Finding | None:
+            return None
+
+    def spy_create_provider(**kwargs: Any) -> BaseProvider:
+        forwarded_calls.append(kwargs)
+        return _NoopProvider()
+
+    monkeypatch.setattr("logicguard.cli.create_provider", spy_create_provider)
+    scan_res = runner.invoke(
+        app,
+        [
+            "scan",
+            str(target),
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-test",
+            "--offline-only",
+        ],
+    )
+    assert scan_res.exit_code == 0
+
+    diff_res = runner.invoke(
+        app,
+        [
+            "diff",
+            "--provider",
+            "openrouter",
+            "--model",
+            "openai/gpt-4o-mini",
+        ],
+    )
+    assert diff_res.exit_code == 0
+    assert forwarded_calls == [
+        {"provider": "anthropic", "model": "claude-test", "offline_only": True},
+        {"provider": "openrouter", "model": "openai/gpt-4o-mini", "offline_only": False},
+    ]
