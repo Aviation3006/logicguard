@@ -141,3 +141,34 @@ def test_print_terminal_writes_to_provided_console() -> None:
     output = buf.getvalue()
     assert "No security findings detected." in output
     assert "offline-ast" in output
+
+
+def test_format_terminal_preserves_bracketed_route_path_in_panel_title() -> None:
+    finding = Finding(
+        rule_id="auth-missing",
+        title="Missing auth check",
+        severity=Severity.HIGH,
+        confidence=0.9,
+        file_path="src/app/users/[id]/route.ts",
+        start_line=2,
+        end_line=3,
+        explanation="Route deletes user without auth.",
+        remediation="Check session before deleting.",
+    )
+    rendered = format_terminal(
+        ScanResult(
+            findings=[finding],
+            files_scanned=1,
+            candidates_evaluated=1,
+            provider="offline-ast",
+            duration_ms=1.5,
+        ),
+        file_sources={
+            "src/app/users/[id]/route.ts": (
+                "export async function DELETE() {\n  return db.users.delete();\n}\n"
+            )
+        },
+    )
+    panel_top_border = rendered.splitlines()[0]
+    assert "src/app/users/[id]/route.ts:2-3" in panel_top_border
+

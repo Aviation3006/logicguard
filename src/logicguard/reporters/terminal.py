@@ -120,7 +120,7 @@ def _build_finding_panel(
 
     return Panel(
         Group(header, metadata, snippet, explanation, remediation),
-        title=location,
+        title=Text(location),
         box=box.ASCII,
         expand=True,
     )
