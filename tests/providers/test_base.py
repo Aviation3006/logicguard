@@ -400,3 +400,38 @@ def test_http_json_provider_rejects_invalid_config_and_supports_jitter() -> None
         assert provider.verify(_sample_context(), _DummyRule()) is None
     assert len(delays) == 1
     assert 1.0 <= delays[0] <= 2.0
+
+
+def test_create_provider_factory_dispatches_and_offline_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from logicguard.providers import (
+        AnthropicProvider,
+        OllamaProvider,
+        OpenRouterProvider,
+        ProviderConfigError,
+        create_provider,
+    )
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    offline = create_provider("openrouter", offline_only=True)
+    assert isinstance(offline, OfflineASTProvider)
+
+    ollama = create_provider("ollama", model="llama3.1:8b")
+    assert isinstance(ollama, OllamaProvider)
+    assert ollama.provider_id == "ollama:llama3.1:8b"
+
+    openrouter = create_provider(
+        "openrouter", api_key="or-key", model="anthropic/claude-3.5-sonnet"
+    )
+    assert isinstance(openrouter, OpenRouterProvider)
+    assert openrouter.provider_id == "openrouter:anthropic/claude-3.5-sonnet"
+
+    anthropic = create_provider("anthropic", api_key="ant-key", timeout=45.0)
+    assert isinstance(anthropic, AnthropicProvider)
+    assert anthropic.timeout == 45.0
+
+    with pytest.raises(ProviderConfigError):
+        create_provider("unknown-provider")
+
