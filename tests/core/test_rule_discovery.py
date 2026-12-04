@@ -26,10 +26,34 @@ def test_base_rule_is_abstract_and_declares_typed_metadata() -> None:
         IncompleteRule()  # type: ignore[abstract]
 
 
-def test_discover_rules_on_empty_logicguard_rules_skips_base() -> None:
+def test_discover_rules_skips_base_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pkg = tmp_path / "base_skip_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    concrete_stub = (
+        "from logicguard.core.models import RuleContext, Severity\n"
+        "from logicguard.rules.base import BaseRule\n"
+        "class SkippedRule(BaseRule):\n"
+        '    rule_id = "skipped-rule"\n'
+        '    title = "Skipped"\n'
+        "    default_severity = Severity.LOW\n"
+        '    cwe_id = "CWE-200"\n'
+        '    languages = ("python",)\n'
+        "    def ast_match(self, context: RuleContext) -> bool: return True\n"
+        '    def build_prompt(self, context: RuleContext) -> str: return "p"\n'
+    )
+    (pkg / "_private.py").write_text(concrete_stub, encoding="utf-8")
+    (pkg / "base.py").write_text(concrete_stub, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    isolated_registry = discover_rules("base_skip_pkg")
+    assert len(isolated_registry) == 0
+    assert isolated_registry.all() == []
+
     registry = discover_rules("logicguard.rules")
-    assert len(registry) == 0
-    assert registry.all() == []
+    for rule in registry:
+        assert type(rule) is not BaseRule
+        assert type(rule).__module__ != "logicguard.rules.base"
 
 
 def test_discover_rules_auto_registers_two_file_rule(
