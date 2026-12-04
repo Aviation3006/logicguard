@@ -1,4 +1,4 @@
-"""Rule detecting inverted auth conditionals, always-true/dead guards, and no-op checks."""
+"""Rule detecting inverted auth conditionals, dead/always-true guards, and no-op checks."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ _AUTH_SUBJECT_RE = re.compile(
 )
 
 _DENY_RE = re.compile(
-    r"(?:\b(?:401|403|unauthorized|forbidden|HTTPException|PermissionError|"
+    r"(?:\b(?:401|403|HTTPException|PermissionError|"
     r"AuthenticationError|AuthorizationError|abort)\b|"
     r"\.\s*status\s*\(\s*40[13]\s*\)|status(?:_code)?\s*[:=]\s*40[13])",
     re.IGNORECASE,
@@ -106,6 +106,32 @@ def _node_text(node: Node, source_bytes: bytes) -> str:
     return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
+def _strip_comments_and_strings(node: Node, source_bytes: bytes) -> str:
+    skip_spans: list[tuple[int, int]] = []
+    stack: list[Node] = [node]
+    while stack:
+        current = stack.pop()
+        if current.type in _SKIP_NODE_TYPES:
+            skip_spans.append((current.start_byte, current.end_byte))
+            continue
+        stack.extend(reversed(current.children))
+
+    if not skip_spans:
+        return _node_text(node, source_bytes)
+
+    skip_spans.sort()
+    chunks: list[bytes] = []
+    cursor = node.start_byte
+    for start, end in skip_spans:
+        if start > cursor:
+            chunks.append(source_bytes[cursor:start])
+        chunks.append(b" ")
+        cursor = max(cursor, end)
+    if cursor < node.end_byte:
+        chunks.append(source_bytes[cursor : node.end_byte])
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _walk_nodes(root: Node) -> list[Node]:
     nodes: list[Node] = []
     stack: list[Node] = [root]
@@ -136,61 +162,6 @@ def _is_non_empty_string_literal(node: Node, source_bytes: bytes) -> bool:
     return len(inner) > 0
 
 
-def _is_tautological_or_dead_condition(cond_node: Node, source_bytes: bytes, language: str) -> bool:
-    expr = _unwrap_parens(cond_node)
-    cond_text = _node_text(expr, source_bytes).strip()
-    if cond_text in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
-        return False
-
-    if expr.type in {"true", "false"}:
-        return True
-
-    for sub in _walk_nodes(expr):
-        u = _unwrap_parens(sub)
-        if language == "python" and u.type == "boolean_operator":
-            op_node = u.child_by_field_name("operator")
-            left = u.child_by_field_name("left")
-            right = u.child_by_field_name("right")
-            if op_node is not None and left is not None and right is not None:
-                op = _node_text(op_node, source_bytes).strip()
-                if op == "or" and (
-                    _is_non_empty_string_literal(left, source_bytes)
-                    or _is_non_empty_string_literal(right, source_bytes)
-                ):
-                    return True
-                if _is_complementary_pair(left, right, source_bytes, language):
-                    return True
-        elif language != "python" and u.type == "binary_expression":
-            op_node = u.child_by_field_name("operator")
-            left = u.child_by_field_name("left")
-            right = u.child_by_field_name("right")
-            if op_node is not None and left is not None and right is not None:
-                op = _node_text(op_node, source_bytes).strip()
-                if op == "||" and (
-                    _is_non_empty_string_literal(left, source_bytes)
-                    or _is_non_empty_string_literal(right, source_bytes)
-                ):
-                    return True
-                if op in {"||", "&&"} and _is_complementary_pair(
-                    left, right, source_bytes, language
-                ):
-                    return True
-                if op in {"==", "===", "!=", "!=="}:
-                    l_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(left), source_bytes))
-                    r_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(right), source_bytes))
-                    if l_txt == r_txt and "(" not in l_txt:
-                        return True
-        elif (
-            language == "python" and u.type == "comparison_operator" and len(u.named_children) == 2
-        ):
-            left, right = u.named_children[0], u.named_children[1]
-            l_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(left), source_bytes))
-            r_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(right), source_bytes))
-            if l_txt == r_txt and "(" not in l_txt:
-                return True
-    return False
-
-
 def _is_complementary_pair(left: Node, right: Node, source_bytes: bytes, language: str) -> bool:
     def strip_not(node: Node) -> tuple[bool, str]:
         u = _unwrap_parens(node)
@@ -199,9 +170,13 @@ def _is_complementary_pair(left: Node, right: Node, source_bytes: bytes, languag
             if arg is not None:
                 return True, re.sub(r"\s+", "", _node_text(_unwrap_parens(arg), source_bytes))
         elif language != "python" and u.type == "unary_expression":
-            op = u.child_by_field_name("operator")
+            op_node = u.child_by_field_name("operator")
             arg = u.child_by_field_name("argument")
-            if op is not None and arg is not None and _node_text(op, source_bytes).strip() == "!":
+            if (
+                op_node is not None
+                and arg is not None
+                and _node_text(op_node, source_bytes).strip() == "!"
+            ):
                 return True, re.sub(r"\s+", "", _node_text(_unwrap_parens(arg), source_bytes))
         return False, re.sub(r"\s+", "", _node_text(u, source_bytes))
 
@@ -210,10 +185,132 @@ def _is_complementary_pair(left: Node, right: Node, source_bytes: bytes, languag
     return l_neg != r_neg and l_base == r_base and bool(l_base)
 
 
+def _extract_literal_comparison(
+    node: Node, source_bytes: bytes, language: str
+) -> tuple[str, str, str] | None:
+    u = _unwrap_parens(node)
+    if language == "python" and u.type == "comparison_operator" and len(u.named_children) == 2:
+        lhs, rhs = _unwrap_parens(u.named_children[0]), _unwrap_parens(u.named_children[1])
+        op_bytes = (
+            source_bytes[lhs.end_byte : rhs.start_byte].decode("utf-8", errors="replace").strip()
+        )
+        if op_bytes in {"==", "!="} and _is_non_empty_string_literal(rhs, source_bytes):
+            lhs_txt = re.sub(r"\s+", "", _node_text(lhs, source_bytes))
+            rhs_txt = _node_text(rhs, source_bytes).strip().strip("'\"")
+            return lhs_txt, op_bytes, rhs_txt
+    elif language != "python" and u.type == "binary_expression":
+        op_node = u.child_by_field_name("operator")
+        left_node = u.child_by_field_name("left")
+        right_node = u.child_by_field_name("right")
+        if op_node is not None and left_node is not None and right_node is not None:
+            op_txt = _node_text(op_node, source_bytes).strip()
+            if op_txt in {"==", "===", "!=", "!=="} and _is_non_empty_string_literal(
+                right_node, source_bytes
+            ):
+                lhs_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(left_node), source_bytes))
+                rhs_txt = _node_text(_unwrap_parens(right_node), source_bytes).strip().strip("'\"`")
+                norm_op = "==" if op_txt in {"==", "==="} else "!="
+                return lhs_txt, norm_op, rhs_txt
+    return None
+
+
+def _is_tautological_or_dead_condition(cond_node: Node, source_bytes: bytes, language: str) -> bool:
+    expr = _unwrap_parens(cond_node)
+    cond_text = _node_text(expr, source_bytes).strip()
+    if cond_text in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+        return False
+
+    # Walk ONLY boolean composition clauses (not into comparison operands like `(role or "guest")`).
+    bool_stack: list[Node] = [expr]
+    while bool_stack:
+        u = _unwrap_parens(bool_stack.pop())
+        if u.type in {"true", "false"}:
+            return True
+
+        if language == "python" and u.type == "not_operator":
+            arg = u.child_by_field_name("argument")
+            if arg is not None:
+                bool_stack.append(arg)
+            continue
+
+        if language != "python" and u.type == "unary_expression":
+            op_n = u.child_by_field_name("operator")
+            arg = u.child_by_field_name("argument")
+            if (
+                op_n is not None
+                and arg is not None
+                and _node_text(op_n, source_bytes).strip() == "!"
+            ):
+                bool_stack.append(arg)
+            continue
+
+        if language == "python" and u.type == "boolean_operator":
+            op_node = u.child_by_field_name("operator")
+            left = u.child_by_field_name("left")
+            right = u.child_by_field_name("right")
+            if op_node is not None and left is not None and right is not None:
+                op_txt = _node_text(op_node, source_bytes).strip()
+                if op_txt == "or" and (
+                    _is_non_empty_string_literal(left, source_bytes)
+                    or _is_non_empty_string_literal(right, source_bytes)
+                ):
+                    return True
+                if _is_complementary_pair(left, right, source_bytes, language):
+                    return True
+                l_cmp = _extract_literal_comparison(left, source_bytes, language)
+                r_cmp = _extract_literal_comparison(right, source_bytes, language)
+                if l_cmp and r_cmp and l_cmp[0] == r_cmp[0] and l_cmp[2] != r_cmp[2]:
+                    if op_txt == "or" and l_cmp[1] == "!=" and r_cmp[1] == "!=":
+                        return True
+                    if op_txt == "and" and l_cmp[1] == "==" and r_cmp[1] == "==":
+                        return True
+                bool_stack.extend([left, right])
+            continue
+
+        if language != "python" and u.type == "binary_expression":
+            op_node = u.child_by_field_name("operator")
+            left = u.child_by_field_name("left")
+            right = u.child_by_field_name("right")
+            if op_node is not None and left is not None and right is not None:
+                op_txt = _node_text(op_node, source_bytes).strip()
+                if op_txt in {"||", "&&"}:
+                    if op_txt == "||" and (
+                        _is_non_empty_string_literal(left, source_bytes)
+                        or _is_non_empty_string_literal(right, source_bytes)
+                    ):
+                        return True
+                    if _is_complementary_pair(left, right, source_bytes, language):
+                        return True
+                    l_cmp = _extract_literal_comparison(left, source_bytes, language)
+                    r_cmp = _extract_literal_comparison(right, source_bytes, language)
+                    if l_cmp and r_cmp and l_cmp[0] == r_cmp[0] and l_cmp[2] != r_cmp[2]:
+                        if op_txt == "||" and l_cmp[1] == "!=" and r_cmp[1] == "!=":
+                            return True
+                        if op_txt == "&&" and l_cmp[1] == "==" and r_cmp[1] == "==":
+                            return True
+                    bool_stack.extend([left, right])
+                    continue
+                if op_txt in {"==", "===", "!=", "!=="}:
+                    l_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(left), source_bytes))
+                    r_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(right), source_bytes))
+                    if l_txt == r_txt and "(" not in l_txt:
+                        return True
+            continue
+
+        if language == "python" and u.type == "comparison_operator" and len(u.named_children) == 2:
+            left, right = u.named_children[0], u.named_children[1]
+            l_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(left), source_bytes))
+            r_txt = re.sub(r"\s+", "", _node_text(_unwrap_parens(right), source_bytes))
+            if l_txt == r_txt and "(" not in l_txt:
+                return True
+
+    return False
+
+
 def _classify_auth_polarity(cond_node: Node, source_bytes: bytes, language: str) -> str | None:
     expr = _unwrap_parens(cond_node)
-    text = _node_text(expr, source_bytes)
-    if not _AUTH_SUBJECT_RE.search(text):
+    stripped_text = _strip_comments_and_strings(expr, source_bytes)
+    if not _AUTH_SUBJECT_RE.search(stripped_text):
         return None
 
     if language == "python" and expr.type == "not_operator":
@@ -255,30 +352,45 @@ def _classify_auth_polarity(cond_node: Node, source_bytes: bytes, language: str)
                 if l_pol == "positive" and r_pol == "positive":
                     return "positive"
                 return None
+            lhs_txt = _node_text(left, source_bytes)
             rhs_clean = _node_text(right, source_bytes).strip().strip("'\"").lower()
+            if (".indexof(" in lhs_txt.lower() and rhs_clean == "-1") or (
+                ".includes(" in lhs_txt.lower() and rhs_clean == "false"
+            ):
+                return "negative" if op_txt in {"==", "==="} else "positive"
             if op_txt in {"!=", "!=="}:
                 return "positive" if rhs_clean in _NON_AUTH_ROLE_VALUES else "negative"
             if op_txt in {"==", "==="}:
                 return "negative" if rhs_clean in _NON_AUTH_ROLE_VALUES else "positive"
+            return None
 
     if language == "python" and expr.type == "comparison_operator":
-        comp_text = _node_text(expr, source_bytes)
-        if re.search(r"\b(?:is\s+None|==\s*(?:None|False))\b", comp_text):
+        if len(expr.named_children) < 2:
+            return None
+        lhs, rhs = expr.named_children[0], expr.named_children[-1]
+        op_raw = (
+            source_bytes[lhs.end_byte : rhs.start_byte].decode("utf-8", errors="replace").strip()
+        )
+        op_norm = re.sub(r"\s+", " ", op_raw)
+        rhs_txt = _node_text(rhs, source_bytes).strip()
+        rhs_lower = rhs_txt.strip("'\"").lower()
+        if op_norm == "not in":
             return "negative"
-        if re.search(r"\b(?:is\s+not\s+None|==\s*True)\b", comp_text):
+        if op_norm == "in":
             return "positive"
-        if "!=" in comp_text:
-            return (
-                "positive"
-                if any(v in comp_text.lower() for v in _NON_AUTH_ROLE_VALUES)
-                else "negative"
-            )
-        if "==" in comp_text:
-            return (
-                "negative"
-                if any(v in comp_text.lower() for v in _NON_AUTH_ROLE_VALUES)
-                else "positive"
-            )
+        if (op_norm == "is" and rhs_txt in {"None", "False"}) or (
+            op_norm == "==" and rhs_txt in {"None", "False"}
+        ):
+            return "negative"
+        if (op_norm == "is not" and rhs_txt in {"None", "False"}) or (
+            op_norm == "!=" and rhs_txt in {"None", "False"}
+        ):
+            return "positive"
+        if op_norm == "!=":
+            return "positive" if rhs_lower in _NON_AUTH_ROLE_VALUES else "negative"
+        if op_norm in {"==", "is"}:
+            return "negative" if rhs_lower in _NON_AUTH_ROLE_VALUES else "positive"
+        return None
 
     return "positive"
 
@@ -286,17 +398,44 @@ def _classify_auth_polarity(cond_node: Node, source_bytes: bytes, language: str)
 def _block_immediately_denies(block_node: Node | None, source_bytes: bytes, language: str) -> bool:
     if block_node is None:
         return False
-    block_text = _node_text(block_node, source_bytes)
-    if not _DENY_RE.search(block_text):
-        return False
     abort_types = (
         {"raise_statement", "return_statement"}
         if language == "python"
         else {"throw_statement", "return_statement"}
     )
     for node in _walk_nodes(block_node):
-        if node.type in abort_types and _DENY_RE.search(_node_text(node, source_bytes)):
+        if node.type in abort_types:
+            stripped = _strip_comments_and_strings(node, source_bytes)
+            if _DENY_RE.search(stripped):
+                return True
+    return False
+
+
+def _following_sibling_denies(if_node: Node, source_bytes: bytes, language: str) -> bool:
+    parent = if_node.parent
+    if parent is None:
+        return False
+    abort_types = (
+        {"raise_statement", "return_statement"}
+        if language == "python"
+        else {"throw_statement", "return_statement"}
+    )
+    saw_self = False
+    for sibling in parent.named_children:
+        if sibling.id == if_node.id:
+            saw_self = True
+            continue
+        if not saw_self or sibling.type in {"comment", "line_comment", "block_comment"}:
+            continue
+        # Only inspect immediate unconditional abort/deny siblings, not separate `if` guards.
+        if sibling.type in abort_types and _DENY_RE.search(
+            _strip_comments_and_strings(sibling, source_bytes)
+        ):
             return True
+        return bool(
+            sibling.type == "expression_statement"
+            and _DENY_RE.search(_strip_comments_and_strings(sibling, source_bytes))
+        )
     return False
 
 
@@ -344,24 +483,46 @@ def _has_discarded_predicate_call(root: Node, source_bytes: bytes, language: str
     return False
 
 
-def _is_stubbed_guard_function(
-    context: RuleContext, root: Node, source_bytes: bytes, language: str
-) -> bool:
-    if not _GUARD_FUNC_NAME_RE.match(context.function_name):
-        return False
+def _find_outer_function_body(root: Node, language: str) -> Node | None:
     func_types = (
         {"function_definition"}
         if language == "python"
         else {"function_declaration", "arrow_function", "function_expression", "method_definition"}
     )
-    for node in _walk_nodes(root):
-        if node.type in func_types:
-            body = node.child_by_field_name("body")
-            if body is None:
-                continue
-            body_text = re.sub(r"\s+", " ", _node_text(body, source_bytes)).strip()
-            if body_text in {"pass", "...", "return", "return True", "{ return true; }", "{}"}:
-                return True
+    stack: list[Node] = [root]
+    while stack:
+        current = stack.pop()
+        if current.type in func_types:
+            return current.child_by_field_name("body")
+        stack.extend(reversed(current.children))
+    return None
+
+
+def _is_stubbed_guard_function(
+    context: RuleContext, root: Node, source_bytes: bytes, language: str
+) -> bool:
+    if not _GUARD_FUNC_NAME_RE.match(context.function_name):
+        return False
+    body = _find_outer_function_body(root, language)
+    if body is None:
+        return False
+    effective = [
+        c for c in body.named_children if c.type not in {"comment", "line_comment", "block_comment"}
+    ]
+    if language == "python" and effective:
+        first = effective[0]
+        if (
+            first.type == "expression_statement"
+            and first.named_children
+            and first.named_children[0].type == "string"
+        ):
+            effective = effective[1:]
+    if not effective:
+        return True
+    if len(effective) == 1:
+        only_text = re.sub(r"\s+", " ", _node_text(effective[0], source_bytes)).strip()
+        if only_text in {"pass", "...", "return", "return True", "return true;", "return true"}:
+            return True
     return False
 
 
@@ -412,19 +573,14 @@ class AiHallucinatedGuardRule(BaseRule):
                 return True
 
             if polarity == "negative" and consequence is not None:
-                cons_text = _node_text(consequence, source_bytes)
-                has_allow_return = "return" in cons_text and not _block_immediately_denies(
+                cons_stripped = _strip_comments_and_strings(consequence, source_bytes)
+                has_allow_return = "return" in cons_stripped and not _block_immediately_denies(
                     consequence, source_bytes, context.language
                 )
                 alt = node.child_by_field_name("alternative")
-                parent_tail = (
-                    _node_text(node.parent, source_bytes)[node.end_byte - node.parent.start_byte :]
-                    if node.parent is not None
-                    else ""
-                )
                 if has_allow_return and (
                     _block_immediately_denies(alt, source_bytes, context.language)
-                    or _DENY_RE.search(parent_tail)
+                    or _following_sibling_denies(node, source_bytes, context.language)
                 ):
                     return True
 

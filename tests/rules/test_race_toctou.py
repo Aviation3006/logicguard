@@ -202,3 +202,74 @@ def test_race_toctou_js_ts_false_positives_and_prompt() -> None:
     assert "api/wallets.py" in prompt
     assert "withdraw" in prompt
     assert "wallet.balance -= amount" in prompt
+
+
+def test_race_toctou_review_edge_cases() -> None:
+    rule = discover_rules("logicguard.rules").get("race_toctou")
+    assert rule is not None
+
+    # I3a: Python elif branch check-then-act outside lock/tx must match.
+    py_elif = (
+        "async def withdraw_elif(wallet_id: int, amount: float, db: AsyncSession):\n"
+        "    wallet = await db.get(Wallet, wallet_id)\n"
+        "    if amount <= 0:\n"
+        "        raise HTTPException(status_code=400)\n"
+        "    elif wallet.balance < amount:\n"
+        "        raise HTTPException(status_code=400)\n"
+        "    wallet.balance -= amount\n"
+        "    await db.commit()\n"
+    )
+    assert rule.ast_match(extract_rule_contexts(py_elif, "python", "api/wallets.py")[0]) is True
+
+    # I3b: Locked check-then-act followed by post-lock audit.create must NOT falsely trigger.
+    locked_plus_audit = (
+        "async def withdraw_locked_audit(\n"
+        "    wallet_id: int, amount: float, store, wallet_lock, audit\n"
+        "):\n"
+        "    async with wallet_lock:\n"
+        "        wallet = await store.get(wallet_id)\n"
+        "        if wallet.balance < amount:\n"
+        "            raise HTTPException(status_code=400)\n"
+        "        wallet.balance -= amount\n"
+        "        await store.save(wallet)\n"
+        "    await audit.create(wallet_id=wallet_id, amount=amount)\n"
+    )
+    assert (
+        rule.ast_match(extract_rule_contexts(locked_plus_audit, "python", "api/wallets.py")[0])
+        is False
+    )
+
+    # I3c: Nested call inside updateMany(...) + preceding param validation must not trigger,
+    # while a comment `# TODO: lock` in `with open(p)` must NOT suppress TOCTOU.
+    js_nested_atomic = (
+        'app.post("/inventory/reserve", async (req, res) => {\n'
+        "  if (req.body.qty <= 0) return res.status(400).end();\n"
+        "  const updated = await prisma.inventory.updateMany({\n"
+        "    where: { id: normalizeId(req.body.itemId), stock: { gte: req.body.qty } },\n"
+        "    data: { stock: { decrement: req.body.qty } },\n"
+        "  });\n"
+        "  if (updated.count === 0) return res.status(409).end();\n"
+        "  return res.json({ ok: true });\n"
+        "});\n"
+    )
+    assert (
+        rule.ast_match(
+            extract_rule_contexts(js_nested_atomic, "javascript", "routes/inventory.js")[0]
+        )
+        is False
+    )
+
+    comment_lock_bypass = (
+        "async def redeem_with_comment_lock(code: str, db, tmp_path):\n"
+        "    coupon = await db.get(Coupon, code)\n"
+        "    if coupon.used:\n"
+        "        raise HTTPException(status_code=409)\n"
+        "    with open(tmp_path) as f:  # TODO: lock\n"
+        "        f.write(code)\n"
+        "    coupon.used = True\n"
+        "    await db.commit()\n"
+    )
+    assert (
+        rule.ast_match(extract_rule_contexts(comment_lock_bypass, "python", "api/coupons.py")[0])
+        is True
+    )

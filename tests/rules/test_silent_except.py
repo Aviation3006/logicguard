@@ -167,3 +167,49 @@ def test_silent_except_js_ts_false_positives_and_prompt() -> None:
     assert "charge_card" in prompt
     assert "stripe.charge(card, amount)" in prompt
     assert "except Exception:" in prompt
+
+
+def test_silent_except_review_edge_cases() -> None:
+    rule = discover_rules("logicguard.rules").get("silent_except")
+    assert rule is not None
+
+    # I1a: String literals mentioning "abort" or "HTTPException" in logs must still match.
+    py_log_literal = (
+        "def save_item(db, item):\n"
+        "    try:\n"
+        "        db.save(item)\n"
+        "    except Exception:\n"
+        '        logger.warning("abort ignored")\n'
+    )
+    assert rule.ast_match(extract_rule_contexts(py_log_literal, "python", "svc.py")[0]) is True
+
+    js_log_literal = (
+        "export async function POST(req: NextRequest) {\n"
+        "  try {\n"
+        "    await prisma.order.update({ where: { id: 1 }, data: { paid: true } });\n"
+        "  } catch (err) {\n"
+        '    console.error("HTTPException swallowed", err);\n'
+        "  }\n"
+        "  return NextResponse.json({ ok: true });\n"
+        "}\n"
+    )
+    assert (
+        rule.ast_match(
+            extract_rule_contexts(js_log_literal, "typescript", "app/api/orders/route.ts")[0]
+        )
+        is True
+    )
+
+    # I1b: Flask-style rollback + (response, 500) tuple properly propagates error.
+    flask_error_tuple = (
+        '@bp.route("/orders", methods=["POST"])\n'
+        "def create_order():\n"
+        "    try:\n"
+        "        db.session.commit()\n"
+        "    except Exception:\n"
+        "        db.session.rollback()\n"
+        '        return jsonify({"error": "failed"}), 500\n'
+    )
+    assert (
+        rule.ast_match(extract_rule_contexts(flask_error_tuple, "python", "views.py")[0]) is False
+    )

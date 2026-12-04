@@ -181,3 +181,70 @@ def test_ai_hallucinated_guard_js_ts_false_positives_and_prompt() -> None:
     assert "wipe_all" in prompt
     assert "if user.is_admin:" in prompt
     assert "+    if user.is_admin:" in prompt
+
+
+def test_ai_hallucinated_guard_review_edge_cases() -> None:
+    rule = discover_rules("logicguard.rules").get("ai_hallucinated_guard")
+    assert rule is not None
+
+    # C5a/C5b/C5c: Safe patterns that must NOT falsely trigger.
+    py_safe_patterns = (
+        "def check_role_membership(current_user):\n"
+        '    if current_user.role not in {"admin", "mod"}:\n'
+        "        raise HTTPException(status_code=403)\n"
+        "    return ok()\n\n"
+        "def check_fallback_role(user):\n"
+        '    if (user.role or "guest") == "admin":\n'
+        "        return allow()\n"
+        "    raise HTTPException(status_code=403)\n\n"
+        "def string_and_comment_fp(msg: str, current_user, target_locked: bool):\n"
+        '    if msg == "if not user.is_admin: pass":\n'
+        '        logger.warning("matched")\n'
+        "    if current_user.is_admin:\n"
+        '        return {"status": "ok", "note": "not 403"}\n'
+        "    if not current_user.is_admin:\n"
+        "        return public_profile()\n"
+        "    if target_locked:\n"
+        "        raise HTTPException(status_code=403)\n"
+    )
+    for ctx in extract_rule_contexts(py_safe_patterns, "python", "api/guards.py"):
+        assert rule.ast_match(ctx) is False
+
+    js_safe_patterns = (
+        "export function safeChecks(req: Request, res: Response, roles: string[]) {\n"
+        '  if (roles.indexOf("admin") === -1) {\n'
+        "    return res.status(403).end();\n"
+        "  }\n"
+        '  if ((req.user?.role || "guest") === "admin") {\n'
+        "    return res.json({ ok: true });\n"
+        "  }\n"
+        "  return res.status(403).end();\n"
+        "}\n\n"
+        "export function requireAuthWithHelper(req: Request, res: Response) {\n"
+        "  const noop = () => {};\n"
+        "  if (!req.user) {\n"
+        "    noop();\n"
+        "    return res.status(401).end();\n"
+        "  }\n"
+        "  return res.json({ ok: true });\n"
+        "}\n"
+    )
+    for ctx in extract_rule_contexts(js_safe_patterns, "typescript", "middleware/auth.ts"):
+        assert rule.ast_match(ctx) is False
+
+    # I4: Stubbed guard with docstring and `or True` / contradictory `!= "a" or != "b"` must match.
+    py_bad_guards = (
+        "def require_admin(user):\n"
+        '    """TODO implement admin check."""\n'
+        "    pass\n\n"
+        "def always_true_or_literal(user):\n"
+        '    if user.role == "admin" or True:\n'
+        "        return allow()\n"
+        "    raise HTTPException(status_code=403)\n\n"
+        "def contradictory_neq(user):\n"
+        '    if user.role != "admin" or user.role != "owner":\n'
+        "        raise HTTPException(status_code=403)\n"
+        "    return allow()\n"
+    )
+    for ctx in extract_rule_contexts(py_bad_guards, "python", "api/bad_guards.py"):
+        assert rule.ast_match(ctx) is True

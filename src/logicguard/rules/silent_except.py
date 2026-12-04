@@ -15,6 +15,18 @@ from tree_sitter import Language, Node, Parser
 from logicguard.core.models import RuleContext, Severity
 from logicguard.rules.base import BaseRule
 
+_SKIP_NODE_TYPES: frozenset[str] = frozenset(
+    {
+        "comment",
+        "line_comment",
+        "block_comment",
+        "string",
+        "string_literal",
+        "string_fragment",
+        "concatenated_string",
+    }
+)
+
 _BROAD_PYTHON_EXCEPTIONS: frozenset[str] = frozenset({"Exception", "BaseException"})
 
 _STATE_CALL_RE = re.compile(
@@ -87,6 +99,32 @@ def _walk_nodes(root: Node, stop_types: frozenset[str] = frozenset()) -> list[No
     return nodes
 
 
+def _strip_comments_and_strings(node: Node, source_bytes: bytes) -> str:
+    skip_spans: list[tuple[int, int]] = []
+    stack: list[Node] = [node]
+    while stack:
+        current = stack.pop()
+        if current.type in _SKIP_NODE_TYPES:
+            skip_spans.append((current.start_byte, current.end_byte))
+            continue
+        stack.extend(reversed(current.children))
+
+    if not skip_spans:
+        return _node_text(node, source_bytes)
+
+    skip_spans.sort()
+    chunks: list[bytes] = []
+    cursor = node.start_byte
+    for start, end in skip_spans:
+        if start > cursor:
+            chunks.append(source_bytes[cursor:start])
+        chunks.append(b" ")
+        cursor = max(cursor, end)
+    if cursor < node.end_byte:
+        chunks.append(source_bytes[cursor : node.end_byte])
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _has_state_operation_python(try_block: Node, source_bytes: bytes) -> bool:
     for node in _walk_nodes(try_block):
         if node.type in {"await", "augmented_assignment"}:
@@ -125,6 +163,20 @@ def _is_broad_python_except(clause: Node, source_bytes: bytes) -> bool:
     return False
 
 
+def _is_flask_error_tuple_return(return_node: Node, source_bytes: bytes) -> bool:
+    for child in return_node.named_children:
+        if child.type in {"expression_list", "tuple"} and len(child.named_children) >= 2:
+            last = child.named_children[-1]
+            if last.type == "integer":
+                try:
+                    code = int(_node_text(last, source_bytes))
+                except ValueError:
+                    continue
+                if 400 <= code <= 599:
+                    return True
+    return False
+
+
 def _python_except_swallows(clause: Node, source_bytes: bytes) -> bool:
     body = next((c for c in clause.named_children if c.type == "block"), None)
     if body is None:
@@ -132,9 +184,15 @@ def _python_except_swallows(clause: Node, source_bytes: bytes) -> bool:
     for node in _walk_nodes(body):
         if node.type == "raise_statement":
             return False
-        if node.type in {"return_statement", "call"}:
-            text = _node_text(node, source_bytes)
-            if _HTTP_ERROR_STATUS_RE.search(text):
+        if node.type == "return_statement":
+            if _is_flask_error_tuple_return(node, source_bytes):
+                return False
+            stripped = _strip_comments_and_strings(node, source_bytes)
+            if _HTTP_ERROR_STATUS_RE.search(stripped):
+                return False
+        if node.type == "call":
+            stripped = _strip_comments_and_strings(node, source_bytes)
+            if _HTTP_ERROR_STATUS_RE.search(stripped):
                 return False
     return True
 
@@ -176,10 +234,10 @@ def _js_catch_swallows(catch_clause: Node, source_bytes: bytes) -> bool:
                 args = node.child_by_field_name("arguments")
                 if args is not None and args.named_children:
                     return False
-        if node.type in {"return_statement", "call_expression"} and _HTTP_ERROR_STATUS_RE.search(
-            _node_text(node, source_bytes)
-        ):
-            return False
+        if node.type in {"return_statement", "call_expression"}:
+            stripped = _strip_comments_and_strings(node, source_bytes)
+            if _HTTP_ERROR_STATUS_RE.search(stripped):
+                return False
     return True
 
 

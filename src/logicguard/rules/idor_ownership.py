@@ -22,7 +22,7 @@ _SKIP_NODE_TYPES: frozenset[str] = frozenset(
         "block_comment",
         "string",
         "string_literal",
-        "template_string",
+        "string_fragment",
         "concatenated_string",
     }
 )
@@ -37,12 +37,24 @@ _DB_FETCH_CALL_RE = re.compile(
     r"(?:^|\.)(?:"
     r"get|get_by_id|find_one|find_by_id|scalar|scalars|query|execute|"
     r"filter|filter_by|where|select|get_object_or_404|get_object|"
-    r"findUnique|findFirst|findById|findByPk|findOne|findOneAndUpdate|"
-    r"findOneAndDelete|delete|update|destroy|remove"
+    r"findUnique|findUniqueOrThrow|findFirst|findFirstOrThrow|findById|findByPk|"
+    r"findOne|findOneBy|findOneAndUpdate|findOneAndDelete|"
+    r"delete|deleteMany|update|updateMany|destroy|remove"
     r")$",
 )
 _DB_NAMESPACE_HINT_RE = re.compile(
     r"^(?:db|session|prisma|mongoose|conn|pool|repo|store|s3|select|[A-Z]\w+\.objects)\b"
+)
+_NON_GUARD_CALL_RE = re.compile(
+    r"(?:^|\.)(?:log|logger|info|warn|error|debug|track\w*|audit\w*|metric\w*|emit|publish|"
+    r"analytics\w*|telemetry\w*)(?:\.|$)",
+    re.IGNORECASE,
+)
+_QUERY_SCOPING_CALL_RE = re.compile(
+    r"(?:^|\.)(?:where|filter|filter_by|findFirst|findFirstOrThrow|findUnique|"
+    r"findUniqueOrThrow|findOne|findOneBy|findOneAndUpdate|findOneAndDelete|"
+    r"updateMany|deleteMany|query|execute|select|scalar|scalars|get|get_by_id)$",
+    re.IGNORECASE,
 )
 
 _OWNER_FIELD_RE = re.compile(
@@ -54,6 +66,10 @@ _OWNER_FIELD_RE = re.compile(
 _ACTOR_RE = re.compile(
     r"\b(?:current_user|session(?:\.user)?|req\.user|req\.auth|request\.user|"
     r"auth(?:\.user)?|actor|ctx\.user|user\.id)\b"
+)
+_ACTOR_ID_EXPR_RE = re.compile(
+    r"\b(?:current_user|session(?:\.user)?|req\.user|req\.auth|request\.user|"
+    r"auth(?:\.user)?|actor|ctx\.user)\.(?:id|user_id|userId)\b"
 )
 _POLICY_HELPER_RE = re.compile(
     r"(?:^|\.)(?:"
@@ -104,7 +120,7 @@ def _node_text(node: Node, source_bytes: bytes) -> str:
 
 
 def _strip_comments_and_strings(node: Node, source_bytes: bytes) -> str:
-    """Return node text with comments and string literals blanked out while preserving spacing."""
+    """Return node text with comments and string contents blanked, preserving ${...}."""
     skip_spans: list[tuple[int, int]] = []
     stack: list[Node] = [node]
     while stack:
@@ -130,24 +146,6 @@ def _strip_comments_and_strings(node: Node, source_bytes: bytes) -> str:
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
-def _extract_id_candidates(context: RuleContext, root: Node, source_bytes: bytes) -> set[str]:
-    candidates: set[str] = set()
-    params = context.ast_signals.get("parameters")
-    if isinstance(params, list):
-        for param in params:
-            name = str(param)
-            if _ID_PARAM_RE.match(name):
-                candidates.add(name)
-
-    # Fallback parameter extraction when ast_signals is sparse.
-    for node in _walk_non_literal(root):
-        if node.type in {"identifier", "property_identifier"}:
-            text = _node_text(node, source_bytes)
-            if _ID_PARAM_RE.match(text):
-                candidates.add(text)
-    return candidates
-
-
 def _walk_non_literal(root: Node) -> list[Node]:
     nodes: list[Node] = []
     stack: list[Node] = [root]
@@ -158,6 +156,30 @@ def _walk_non_literal(root: Node) -> list[Node]:
         nodes.append(current)
         stack.extend(reversed(current.children))
     return nodes
+
+
+def _extract_param_names_from_ast(root: Node, source_bytes: bytes, language: str) -> list[str]:
+    names: list[str] = []
+    param_containers = (
+        {"parameters"} if language == "python" else {"formal_parameters", "parameter"}
+    )
+    for node in _walk_non_literal(root):
+        if node.type in param_containers:
+            for sub in _walk_non_literal(node):
+                if sub.type == "identifier":
+                    names.append(_node_text(sub, source_bytes))
+            break
+    return names
+
+
+def _extract_id_candidates(context: RuleContext, root: Node, source_bytes: bytes) -> set[str]:
+    params = context.ast_signals.get("parameters")
+    raw_params = (
+        [str(p) for p in params]
+        if isinstance(params, list) and params
+        else _extract_param_names_from_ast(root, source_bytes, context.language)
+    )
+    return {name for name in raw_params if _ID_PARAM_RE.match(name)}
 
 
 def _has_user_supplied_id(
@@ -190,15 +212,15 @@ def _has_direct_id_db_lookup(
         if func_node is None or args_node is None:
             continue
         callee = re.sub(r"\s+", "", _node_text(func_node, source_bytes))
-        if not (_DB_FETCH_CALL_RE.search(callee) or _DB_NAMESPACE_HINT_RE.search(callee)):
+        if not _DB_FETCH_CALL_RE.search(callee) or _NON_GUARD_CALL_RE.search(callee):
             continue
-        if not _DB_FETCH_CALL_RE.search(callee):
-            continue
-        # Require DB/ORM/storage context either in callee or call arguments (e.g. select(Order)).
+
         call_text = _strip_comments_and_strings(node, source_bytes)
         args_text = _strip_comments_and_strings(args_node, source_bytes)
-        has_id_ref = _REQUEST_ID_EXPR_RE.search(args_text) or any(
-            re.search(rf"\b{re.escape(cand)}\b", args_text) for cand in id_candidates
+        # Strip actor's own ID references (e.g. current_user.id / session.user.id) for /me.
+        args_without_actor_id = _ACTOR_ID_EXPR_RE.sub("", args_text)
+        has_id_ref = bool(_REQUEST_ID_EXPR_RE.search(args_without_actor_id)) or any(
+            re.search(rf"\b{re.escape(cand)}\b", args_without_actor_id) for cand in id_candidates
         )
         has_db_context = bool(
             _DB_NAMESPACE_HINT_RE.search(callee)
@@ -222,12 +244,18 @@ def _has_ownership_check(root: Node, source_bytes: bytes, language: str) -> bool
     for node in _walk_non_literal(root):
         if node.type == call_type:
             func_node = node.child_by_field_name("function")
-            if func_node is not None:
-                callee = re.sub(r"\s+", "", _node_text(func_node, source_bytes))
-                if _POLICY_HELPER_RE.search(callee):
-                    return True
-            call_text = _strip_comments_and_strings(node, source_bytes)
-            if _OWNER_FIELD_RE.search(call_text) and _ACTOR_RE.search(call_text):
+            if func_node is None:
+                continue
+            callee = re.sub(r"\s+", "", _node_text(func_node, source_bytes))
+            if _POLICY_HELPER_RE.search(callee):
+                return True
+            if _NON_GUARD_CALL_RE.search(callee) or not _QUERY_SCOPING_CALL_RE.search(callee):
+                continue
+            args_node = node.child_by_field_name("arguments")
+            if args_node is None:
+                continue
+            args_text = _strip_comments_and_strings(args_node, source_bytes)
+            if _OWNER_FIELD_RE.search(args_text) and _ACTOR_RE.search(args_text):
                 return True
         elif node.type in cmp_types:
             cmp_text = _strip_comments_and_strings(node, source_bytes)

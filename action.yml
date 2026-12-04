@@ -64,7 +64,7 @@ runs:
       run: |
         set -euo pipefail
         if command -v uv >/dev/null 2>&1; then
-          uv venv "$VENV_DIR"
+          uv venv --clear "$VENV_DIR"
           if [ -x "$VENV_DIR/bin/python" ]; then
             uv pip install --python "$VENV_DIR/bin/python" "$ACTION_PATH"
           else
@@ -109,6 +109,18 @@ runs:
         fi
 
         if [ -n "$base_ref" ]; then
+          if ! git cat-file -e "$base_ref^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin "$base_ref" >/dev/null 2>&1 || true
+          fi
+          if ! git cat-file -e "$base_ref^{commit}" >/dev/null 2>&1; then
+            if [ -z "$INPUT_BASE" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              echo "::warning::PR base commit '$base_ref' is absent locally (shallow clone); falling back to HEAD~1."
+              base_ref="HEAD~1"
+            else
+              echo "::error::Base ref '$base_ref' is not available locally. Configure actions/checkout with 'fetch-depth: 0'."
+              exit 2
+            fi
+          fi
           args+=(--base "$base_ref")
         fi
         if [ -n "$INPUT_FAIL_ON" ]; then
