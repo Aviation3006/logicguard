@@ -6,7 +6,36 @@ build-backend = "hatchling.build"
 name = "logicguard"
 version = "0.1.0"
 description = "Diff-aware static + LLM reasoning engine for business-logic flaws"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "Avi Narain", email = "founder@logicguard.me" }]
+keywords = [
+    "security",
+    "static-analysis",
+    "sast",
+    "ast",
+    "llm",
+    "sarif",
+    "tree-sitter",
+    "business-logic",
+    "code-review",
+    "devsecops",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
 dependencies = [
     "pydantic>=2.0",
     "tree-sitter>=0.24",
@@ -17,6 +46,11 @@ dependencies = [
     "typer>=0.12",
     "rich>=13.7",
 ]
+
+[project.urls]
+Homepage = "https://logicguard.me"
+Repository = "https://github.com/Aviation3006/logicguard"
+Issues = "https://github.com/Aviation3006/logicguard/issues"
 
 [project.scripts]
 logicguard = "logicguard.cli:app"

@@ -22,6 +22,10 @@ inputs:
     description: "Model override for the configured provider."
     required: false
     default: ""
+  api-key:
+    description: "API key for the selected cloud LLM provider (openrouter or anthropic)."
+    required: false
+    default: ""
   offline-only:
     description: "Set to 'true' to restrict execution to offline/local providers only."
     required: false
@@ -94,11 +98,28 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_MODEL: ${{ inputs.model }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
         INPUT_OFFLINE_ONLY: ${{ inputs.offline-only }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: |
         set -euo pipefail
+        if [ -n "$INPUT_API_KEY" ]; then
+          provider_lc="$(printf '%s' "$INPUT_PROVIDER" | tr '[:upper:]' '[:lower:]')"
+          case "$provider_lc" in
+            openrouter)
+              export OPENROUTER_API_KEY="$INPUT_API_KEY"
+              ;;
+            anthropic)
+              export ANTHROPIC_API_KEY="$INPUT_API_KEY"
+              ;;
+            "")
+              export OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-$INPUT_API_KEY}"
+              export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-$INPUT_API_KEY}"
+              ;;
+          esac
+        fi
+
         args=(diff --format sarif --output "$INPUT_SARIF_FILE")
 
         base_ref="$INPUT_BASE"

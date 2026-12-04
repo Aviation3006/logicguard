@@ -1,0 +1,44 @@
+name: LogicGuard Dogfood
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  logicguard-diff:
+    name: LogicGuard PR Diff Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check OpenRouter API key availability
+        id: check_secret
+        shell: bash
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -n "$OPENROUTER_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::OPENROUTER_API_KEY secret is unavailable (e.g., fork PR); skipping LogicGuard LLM scan."
+          fi
+
+      - name: Check out repository
+        if: steps.check_secret.outputs.has_key == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run LogicGuard security diff scan
+        if: steps.check_secret.outputs.has_key == 'true'
+        uses: ./
+        with:
+          provider: openrouter
+          model: openrouter/free
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
