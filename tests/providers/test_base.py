@@ -362,9 +362,12 @@ def test_http_json_provider_protected_post_helpers_and_validate_verification() -
             async_res = await provider._post_async("https://example.test/v", {}, {"hello": "async"})
             assert sync_res == {"echo": {"hello": "sync"}}
             assert async_res == {"echo": {"hello": "async"}}
-            assert provider._validate_verification(
-                json.dumps({"is_vulnerable": False, "finding": None})
-            ) is None
+            assert (
+                provider._validate_verification(
+                    json.dumps({"is_vulnerable": False, "finding": None})
+                )
+                is None
+            )
             with pytest.raises(ProviderResponseError):
                 provider._validate_verification("{bad")
             with pytest.raises(ProviderResponseError):
@@ -527,10 +530,7 @@ def test_provider_validation_helpers_bool_rejection_and_exports(
     assert "DEFAULT_OPENROUTER_TIMEOUT" in providers_pkg.__all__
 
     monkeypatch.setenv("TEST_PROVIDER_KEY", "  env-secret  ")
-    assert (
-        resolve_api_key(None, env_var="TEST_PROVIDER_KEY", provider_name="Test")
-        == "env-secret"
-    )
+    assert resolve_api_key(None, env_var="TEST_PROVIDER_KEY", provider_name="Test") == "env-secret"
     assert (
         resolve_api_key("  direct-secret ", env_var="TEST_PROVIDER_KEY", provider_name="Test")
         == "direct-secret"
@@ -554,4 +554,3 @@ def test_provider_validation_helpers_bool_rejection_and_exports(
                 base_url="https://example.test",
                 max_retries=bad_retries,
             )
-

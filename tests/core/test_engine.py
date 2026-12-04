@@ -70,10 +70,7 @@ class _StubProvider(BaseProvider):
 
 
 def test_engine_scan_diff_filters_false_positives_and_counts_telemetry() -> None:
-    source = (
-        "def admin_safe():\n    return True\n\n"
-        "def admin_wipe():\n    return 'wiped'\n"
-    )
+    source = "def admin_safe():\n    return True\n\ndef admin_wipe():\n    return 'wiped'\n"
     diff = (
         "diff --git a/routes.py b/routes.py\n"
         "--- a/routes.py\n"

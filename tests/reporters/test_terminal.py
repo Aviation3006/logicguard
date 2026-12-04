@@ -248,4 +248,3 @@ def test_format_terminal_handles_backslash_file_sources_and_provider_brackets() 
     assert "second_line()" in rendered
     assert "[source unavailable]" not in rendered
     assert "custom/[v1]" in rendered
-

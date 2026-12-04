@@ -123,9 +123,7 @@ class AnthropicProvider(HTTPJSONProvider):
             ):
                 tool_input = block.get("input")
                 if not isinstance(tool_input, dict):
-                    raise ProviderResponseError(
-                        "anthropic tool_use block missing object 'input'"
-                    )
+                    raise ProviderResponseError("anthropic tool_use block missing object 'input'")
                 return self._validate_verification(tool_input)
 
         raise ProviderResponseError(

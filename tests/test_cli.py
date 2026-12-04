@@ -262,9 +262,7 @@ def test_get_git_diff_rejects_missing_git_and_non_repo(
         get_git_diff(cwd=tmp_path)
 
 
-def test_cli_scan_terminal_output_to_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_scan_terminal_output_to_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "routes.py"
     target.write_text("def safe():\n    return 1\n", encoding="utf-8")
     monkeypatch.setattr("logicguard.cli.discover_rules", _populated_registry)
@@ -356,6 +354,7 @@ def test_cli_discover_rules_import_and_syntax_errors_exit_2(
     target.write_text("def f():\n    return 1\n", encoding="utf-8")
 
     for exc in (ImportError("broken rule import"), SyntaxError("bad rule syntax")):
+
         def _boom(_: str = "logicguard.rules", *, err: BaseException = exc) -> RuleRegistry:
             raise err
 

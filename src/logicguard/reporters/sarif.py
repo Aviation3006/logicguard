@@ -93,10 +93,7 @@ def _build_sarif_result(finding: Finding, rule_index: int) -> dict[str, Any]:
         "ruleIndex": rule_index,
         "level": _SEVERITY_TO_SARIF_LEVEL[finding.severity],
         "message": {
-            "text": (
-                f"{finding.title}: {finding.explanation} "
-                f"Remediation: {finding.remediation}"
-            )
+            "text": (f"{finding.title}: {finding.explanation} Remediation: {finding.remediation}")
         },
         "locations": [
             {
@@ -148,9 +145,7 @@ def build_sarif_report(
                     cwe_id=finding.cwe_id,
                 )
             )
-        sarif_results.append(
-            _build_sarif_result(finding, rule_index_by_id[finding.rule_id])
-        )
+        sarif_results.append(_build_sarif_result(finding, rule_index_by_id[finding.rule_id]))
 
     return {
         "$schema": SARIF_SCHEMA_URI,
