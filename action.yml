@@ -1,0 +1,157 @@
+name: "LogicGuard Security Diff Scan"
+description: "Run diff-aware static + LLM business-logic security scanning and upload SARIF 2.1.0 results to GitHub Code Scanning."
+author: "LogicGuard Contributors"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  base:
+    description: "Base git ref to diff against (--base <ref>). Defaults to PR base SHA or HEAD~1."
+    required: false
+    default: ""
+  fail-on:
+    description: "Minimum severity threshold that causes exit code 1 (low|medium|high|critical)."
+    required: false
+    default: "high"
+  provider:
+    description: "LLM reasoning provider (ollama|openrouter|anthropic)."
+    required: false
+    default: ""
+  model:
+    description: "Model override for the configured provider."
+    required: false
+    default: ""
+  offline-only:
+    description: "Set to 'true' to restrict execution to offline/local providers only."
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Path where the SARIF 2.1.0 report will be written."
+    required: false
+    default: "logicguard.sarif"
+  upload-sarif:
+    description: "Upload the generated SARIF file to GitHub Code Scanning."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version to provision when installing LogicGuard."
+    required: false
+    default: "3.11"
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report."
+    value: ${{ inputs.sarif-file }}
+  exit-code:
+    description: "Exit status returned by logicguard diff (0=clean, 1=findings >= fail-on, 2=error)."
+    value: ${{ steps.scan.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install LogicGuard
+      id: install
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        VENV_DIR: ${{ runner.temp }}/logicguard-venv
+      run: |
+        set -euo pipefail
+        if command -v uv >/dev/null 2>&1; then
+          uv venv "$VENV_DIR"
+          if [ -x "$VENV_DIR/bin/python" ]; then
+            uv pip install --python "$VENV_DIR/bin/python" "$ACTION_PATH"
+          else
+            uv pip install --python "$VENV_DIR/Scripts/python.exe" "$ACTION_PATH"
+          fi
+        else
+          python -m venv "$VENV_DIR"
+          if [ -x "$VENV_DIR/bin/pip" ]; then
+            "$VENV_DIR/bin/pip" install --no-cache-dir "$ACTION_PATH"
+          else
+            "$VENV_DIR/Scripts/pip.exe" install --no-cache-dir "$ACTION_PATH"
+          fi
+        fi
+
+        if [ -x "$VENV_DIR/bin/logicguard" ]; then
+          echo "bin=$VENV_DIR/bin/logicguard" >> "$GITHUB_OUTPUT"
+        else
+          echo "bin=$VENV_DIR/Scripts/logicguard.exe" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Run LogicGuard diff (SARIF)
+      id: scan
+      shell: bash
+      env:
+        LOGICGUARD_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_OFFLINE_ONLY: ${{ inputs.offline-only }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        args=(diff --format sarif --output "$INPUT_SARIF_FILE")
+
+        base_ref="$INPUT_BASE"
+        if [ -z "$base_ref" ] && [ -n "${PR_BASE_SHA:-}" ]; then
+          base_ref="$PR_BASE_SHA"
+        elif [ -z "$base_ref" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+          base_ref="HEAD~1"
+        fi
+
+        if [ -n "$base_ref" ]; then
+          args+=(--base "$base_ref")
+        fi
+        if [ -n "$INPUT_FAIL_ON" ]; then
+          args+=(--fail-on "$INPUT_FAIL_ON")
+        fi
+        if [ -n "$INPUT_PROVIDER" ]; then
+          args+=(--provider "$INPUT_PROVIDER")
+        fi
+        if [ -n "$INPUT_MODEL" ]; then
+          args+=(--model "$INPUT_MODEL")
+        fi
+        if [ "$INPUT_OFFLINE_ONLY" = "true" ]; then
+          args+=(--offline-only)
+        fi
+
+        set +e
+        "$LOGICGUARD_BIN" "${args[@]}"
+        rc=$?
+        set -e
+
+        echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+        if [ -s "$INPUT_SARIF_FILE" ]; then
+          echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif_exists=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.scan.outputs.sarif_exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+
+    - name: Enforce LogicGuard exit status
+      if: always() && steps.scan.outcome == 'success'
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+      run: |
+        if [ -z "${EXIT_CODE:-}" ]; then
+          echo "::error::LogicGuard scan step did not report an exit code."
+          exit 2
+        fi
+        if [ "$EXIT_CODE" -ne 0 ]; then
+          exit "$EXIT_CODE"
+        fi
