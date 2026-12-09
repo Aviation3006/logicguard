@@ -11,10 +11,10 @@ def test_ai_hallucinated_guard_auto_registered_and_all_five_rules_present() -> N
         "idor_ownership",
         "race_toctou",
         "ai_hallucinated_guard",
+        "path_traversal_upload",
         "open_redirect",
     }
     assert {r.rule_id for r in registry.all()} == expected_ids
-
     rule = registry.get("ai_hallucinated_guard")
     assert rule is not None
     assert rule.rule_id == "ai_hallucinated_guard"
